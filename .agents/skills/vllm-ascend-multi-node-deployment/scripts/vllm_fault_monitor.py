@@ -39,6 +39,8 @@ UNKNOWN_PROBE_CONFIRMATIONS = 3
 PROBE_EXECUTION_ERROR = "probe_execution_error"
 GATEWAY_AUTO_DISABLED = "gateway_auto_disabled"
 GATEWAY_ERROR_CONFIRMATIONS = 3
+DEFAULT_PROBE_INTERVAL_SECONDS = 30.0
+DEFAULT_BUSINESS_PROBE_INTERVAL_SECONDS = 600.0
 GATEWAY_MODELS_EVENT = "gateway_models"
 GATEWAY_ERROR_EVENT = "gateway_error"
 GATEWAY_USER_ID_ENV = "VLLM_GATEWAY_ADMIN_USER_ID"
@@ -196,6 +198,17 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
     services = manifest.get("services")
     if not isinstance(services, list):
         raise ValueError("manifest services must be a list")
+    try:
+        business_probe_interval = float(
+            manifest.get(
+                "business_probe_interval_seconds",
+                DEFAULT_BUSINESS_PROBE_INTERVAL_SECONDS,
+            )
+        )
+    except (TypeError, ValueError) as exc:
+        raise ValueError("business_probe_interval_seconds must be positive") from exc
+    if business_probe_interval <= 0:
+        raise ValueError("business_probe_interval_seconds must be positive")
     services_by_id: dict[str, list[Mapping[str, Any]]] = {}
     for service in services:
         if not isinstance(service, Mapping):
@@ -488,6 +501,8 @@ def _probe_details(
 def _service_probe(
     executor: RemoteExecutor,
     service: Mapping[str, Any],
+    *,
+    include_business_probe: bool = True,
 ) -> tuple[dict[str, Any], list[str]]:
     service_id = str(service.get("service_id") or service.get("container") or "unknown")
     host = _host(service)
@@ -565,6 +580,8 @@ def _service_probe(
         ("log_check", "log_check_command", "log_error"),
         ("business_probe", "business_probe_command", "business_ok"),
     ):
+        if name == "business_probe" and not include_business_probe:
+            continue
         command = _command(service.get(command_key))
         if command is None or (name == "process" and observation["container_status"] != "running"):
             continue
@@ -984,6 +1001,13 @@ class Monitor:
             else 0
         )
         self.current_status: str | None = None
+        self.business_probe_interval_seconds = float(
+            self.manifest.get(
+                "business_probe_interval_seconds",
+                DEFAULT_BUSINESS_PROBE_INTERVAL_SECONDS,
+            )
+        )
+        self.last_business_probe_started: float | None = None
         self.executor = RemoteExecutor(
             int(self.manifest.get("probe_timeout_seconds", 20))
         )
@@ -1318,9 +1342,12 @@ class Monitor:
         self,
         service: Mapping[str, Any],
         signals: Sequence[str],
+        *,
+        preserve_missing: set[str] | None = None,
     ) -> tuple[list[str], int, str | None]:
         service_id = str(service.get("service_id") or service.get("container") or "unknown")
         current_soft = set(signals).intersection(SOFT_SIGNALS)
+        preserve_missing = preserve_missing or set()
         confirmed: list[str] = [signal for signal in signals if signal in HARD_SIGNALS]
         first_failed_at: str | None = None
         confirmation_count = 1
@@ -1328,6 +1355,8 @@ class Monitor:
         for signal in SOFT_SIGNALS:
             key = (service_id, signal)
             if signal not in current_soft:
+                if signal in preserve_missing:
+                    continue
                 self.soft_failure_counts.pop(key, None)
                 self.soft_failure_first_seen.pop(key, None)
                 continue
@@ -1378,12 +1407,24 @@ class Monitor:
         }
 
     def probe(
-        self, service: Mapping[str, Any], trigger: Mapping[str, Any] | None
+        self,
+        service: Mapping[str, Any],
+        trigger: Mapping[str, Any] | None,
+        *,
+        include_business_probe: bool = True,
     ) -> dict[str, Any]:
-        observation, evidence = _service_probe(self.executor, service)
+        observation, evidence = _service_probe(
+            self.executor,
+            service,
+            include_business_probe=include_business_probe,
+        )
         observed_signals = _signals(observation)
         signals, confirmation_count, first_failed_at = self.confirm_signals(
-            service, observed_signals
+            service,
+            observed_signals,
+            preserve_missing={"business_failed"}
+            if not include_business_probe and _command(service.get("business_probe_command"))
+            else None,
         )
         if signals:
             self._record_incident(
@@ -1479,6 +1520,13 @@ class Monitor:
         sequence = self.heartbeat_count + 1
         started_at = utc_now()
         started = time.monotonic()
+        include_business_probe = (
+            self.last_business_probe_started is None
+            or started - self.last_business_probe_started
+            >= self.business_probe_interval_seconds
+        )
+        if include_business_probe:
+            self.last_business_probe_started = started
         track_state = self.current_status is not None
         if track_state:
             self.write_state(
@@ -1503,7 +1551,11 @@ class Monitor:
                 if self.stop_event.is_set():
                     round_status = "interrupted"
                     break
-                result = self.probe(service, None)
+                result = self.probe(
+                    service,
+                    None,
+                    include_business_probe=include_business_probe,
+                )
                 completed_services += 1
                 if result["signals"] or result["inconclusive_probes"]:
                     problem_services.append(result)
@@ -1623,7 +1675,9 @@ class Monitor:
         self.start_watchers()
         self.probe_all()
         self.write_state("running")
-        interval = float(self.manifest.get("probe_interval_seconds", 30))
+        interval = float(
+            self.manifest.get("probe_interval_seconds", DEFAULT_PROBE_INTERVAL_SECONDS)
+        )
         next_probe_at = time.monotonic() + interval
         try:
             while not self.stop_event.is_set():

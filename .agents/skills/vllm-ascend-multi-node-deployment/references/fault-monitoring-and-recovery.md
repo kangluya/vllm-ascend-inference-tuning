@@ -85,6 +85,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
   },
   "probe_timeout_seconds": 20,
   "probe_interval_seconds": 30,
+  "business_probe_interval_seconds": 600,
   "services": [
     {
       "service_id": "decode-0",
@@ -158,7 +159,8 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - control_host.ssh_target：Agent 从 Pi 容器通过 SSH 读取事件和部署资料时使用的目标；
 - agent_notify.endpoint：监控进程向 Pi Extension 上报事件的 HTTP 地址，必须是监控进程可送达的地址。Pi Extension 在 Pi 会话期间固定监听 `0.0.0.0:8765`；清单默认使用控制宿主机可达的 Pi 所在机器实际 IP，例如 `http://192.168.1.100:8765/v1/fault-events`，不得把监听地址 `0.0.0.0` 写入 endpoint。直连不可达时，才使用 Pi 主动建立的 SSH 反向隧道，并把 endpoint 配置为控制宿主机上的隧道落点。通知接口无认证，只适用于受控网络，不得暴露到公网或其他不受信任网络；
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；
-- `probe_interval_seconds` 控制全量巡检周期。；
+- `probe_interval_seconds` 控制基础全量巡检周期；
+- `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行 Docker、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
 - `gateway` 是可选增强配置；省略或将 `gateway.enabled` 设为 `false` 时，监控完全按原有内部探针运行；启用后也不会停止任何现有探针；
 - `gateway.base_url` 是控制宿主机可访问的 Boom Gateway origin，只允许不含路径、用户名、密码、查询参数和 fragment 的绝对 HTTP(S) 地址；
 - `gateway.poll_interval_seconds` 控制 `/dashboard/api/admin/models` 的轮询周期，`gateway.request_timeout_seconds` 控制单次管理请求等待时间，两者都必须大于 0；
@@ -173,7 +175,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - `readiness_command` 只对自身监听 API 端口的服务配置，使用部署验收通过的命令；
 - npu_command：NPU 健康检查命令；只检查该服务实际占用的卡，不检查同节点其他服务占用的卡，避免其他服务的卡故障误报本服务；卡号和数量取自该服务部署时的设备分配（如 --device 挂载的 davinci 卡号）；示例形态（服务占用 0、1 两张卡）：`test "$(npu-smi info | grep -cE '^\| +(0|1) .*OK')" -eq 2`；
 - log_check_command：可选的日志检查命令；命令退出码为 0 表示最近窗口没有匹配错误，非 0 表示发现日志错误或检查失败；不包含 KV connector 专用判断；
-- `business_probe_command` 在部署的入口服务上配置，使用本次验收通过的最小业务请求。普通多机直连 Master 的 OpenAI API，PD 分离经 Proxy 检查完整链路。非流式探针直接调用 `curl` 时，保留 JSON 正文供监控识别 `error`。
+- `business_probe_command` 在部署的入口服务上配置，使用本次验收通过的最小业务请求。普通多机直连 Master 的 OpenAI API，PD 分离经 Proxy 检查完整链路。该探测按 `business_probe_interval_seconds` 降频执行，避免长上下文或真实推理请求每轮重复占用服务计算资源。非流式探针直接调用 `curl` 时，保留 JSON 正文供监控识别 `error`。
 - Agent 为 `readiness_command` 或 `business_probe_command` 生成直接调用 `curl` 的命令时，必须在命令数组中加入 `"--write-out", "\\nhttp=%{http_code}\\n"`，在标准输出的独立末行打印 HTTP 状态码。
 - depends_on：服务依赖，值可以是依赖服务的 service_id、container 或 recovery_group；上游事件处于 processing 时，下游软信号只记录、不重复通知 Agent；
 - recovery_scope：Agent 选择恢复范围时使用的部署事实。
