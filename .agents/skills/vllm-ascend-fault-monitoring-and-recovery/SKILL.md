@@ -19,20 +19,20 @@ description: 为已验收的 vLLM-Ascend 普通多机或 PD 分离服务初始�
 
 1. 确认部署已经通过验收，或完成已有部署的实机核对和接入验收；
 2. 生成独立的 `monitor-manifest.json`，为每个可独立恢复的模型服务分配 `deployment_key`；
-3. 按清单配置进程、容器、NPU、readiness、日志、业务和可选 Gateway 探针；
+3. 按清单配置进程、容器、NPU、readiness、日志和业务探针；
 4. 登记 Pi Fault Events 路由并确认 `/health` 返回当前 deployment key；
 5. 复制并启动 systemd 监控单元，确认 `monitor-state.json` 和心跳正常；
 6. 收到事件后读取 incident、部署报告和命令记录，重新复核现场；
 7. 选择最小安全恢复范围，执行恢复并完成 readiness、通信、模型身份和真实 completion 验收；
 8. 更新 incident 状态；服务停止时先停监控，再按逆依赖顺序停止服务。
 
-详细字段契约、探测规则、事件状态、恢复策略、Gateway 接入和会话恢复流程见 [故障监控与恢复](references/fault-monitoring-and-recovery.md)。
+详细字段契约、探测规则、事件状态、恢复策略和会话恢复流程见 [故障监控与恢复](references/fault-monitoring-and-recovery.md)。
 
 ## 目录职责
 
 - `scripts/vllm_fault_monitor.py`：常驻探测进程，只探测和上报，不执行服务恢复；
 - `references/fault-monitoring-and-recovery.md`：监控清单、systemd、事件处理和恢复规则；
-- `tests/test_fault_monitor.py`：探测、事件状态、证据追加、依赖抑制和 Gateway 相关测试；
+- `tests/test_fault_monitor.py`：探测、事件状态、证据追加和依赖抑制测试；
 - `.pi/extensions/vllm-fault-events.ts`：Pi 会话侧的事件接收和 Agent 唤醒扩展，不属于本 skill 的脚本目录。
 
 ## 与多机部署 Skill 的交接

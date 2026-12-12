@@ -1,6 +1,6 @@
 # 故障监控与恢复
 
-本文件供 vLLM 多机部署服务使用：部署验收通过后或直接接入已有部署时，按本文件初始化故障监控（第 1-3 章），故障事件到达当前 Pi 后按本文件执行复核、恢复和验收（第 4-5 章），用户要求停止服务时按第 6 章执行，Pi 会话结束或崩溃后按第 7 章恢复监控接管。监控进程只负责探测和 HTTP 上报，不执行恢复动作；Agent 负责监控初始化、复核、判断、恢复、验收和停止。接入 Boom Gateway 时，现有 Docker、进程、NPU、readiness、日志和业务探针全部保留，Gateway 只作为额外的摘流状态来源。
+本文件供 vLLM 多机部署服务使用：部署验收通过后或直接接入已有部署时，按本文件初始化故障监控（第 1-3 章），故障事件到达当前 Pi 后按本文件执行复核、恢复和验收（第 4-5 章），用户要求停止服务时按第 6 章执行，Pi 会话结束或崩溃后按第 7 章恢复监控接管。监控进程只负责探测和 HTTP 上报，不执行恢复动作；Agent 负责监控初始化、复核、判断、恢复、验收和停止。
 
 ## 1. 监控初始化
 
@@ -23,14 +23,13 @@
 
 执行本节前必须满足以下任一条件：本次新部署已经通过部署验收，或者已有部署已经完成第 1.2 节的核对、记录和接入验收。满足条件后按以下顺序初始化监控：
 
-存在多个能够独立停止、重建和验收的模型服务部署时，对每个模型服务部署分别执行以下步骤。每个模型服务部署使用独立的 `deployment_key`、部署目录、monitor-manifest.json 和 systemd 单元；同一模型服务部署内部必须共同恢复的 Master/Worker 或 Prefill/Decode/Proxy/Mooncake 作为服务组件继续放在同一份清单的 `services` 数组中。多个模型服务部署可以运行在同一台控制宿主机并共享监控脚本、Pi 通知地址和 Gateway 管理凭据，但 monitor-state.json、events、deployment_report.json 和 commands.log 必须按 deployment_key 隔离。
+存在多个能够独立停止、重建和验收的模型服务部署时，对每个模型服务部署分别执行以下步骤。每个模型服务部署使用独立的 `deployment_key`、部署目录、monitor-manifest.json 和 systemd 单元；同一模型服务部署内部必须共同恢复的 Master/Worker 或 Prefill/Decode/Proxy/Mooncake 作为服务组件继续放在同一份清单的 `services` 数组中。多个模型服务部署可以运行在同一台控制宿主机并共享监控脚本和 Pi 通知地址，但 monitor-state.json、events、deployment_report.json 和 commands.log 必须按 deployment_key 隔离。
 
-1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的节点、容器、recovery_group、基于实机进程身份生成的必填容器内进程检查命令、readiness、NPU 和可选日志/业务探针命令；需要接入 Gateway 时，额外配置第 3.2 节的可选 `gateway` 映射，不删除或关闭原有服务探针；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
+1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的节点、容器、recovery_group、基于实机进程身份生成的必填容器内进程检查命令、readiness、NPU 和可选日志/业务探针命令；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
 2. 调用 Pi Extension 的 vllm_fault_register_deployment 注册 deployment_key 到当前 Pi 会话；从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
-3. 配置接入 boom Gateway 时，从控制宿主机验证 Gateway 管理地址可达、管理员认证有效，并通过 `/dashboard/api/admin/models` 确认每个 `gateway_deployment_id` 唯一存在且映射到正确的入口服务；认证信息必须通过第 2.2 节规定的 systemd credential 提供，不写入清单；验证失败时保留原有探针配置并停止 Gateway 的接入，不得带着错误映射启动；
-4. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；
-5. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
-6. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。
+3. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；
+4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
+5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。
 
 ## 2. systemd 监控单元
 
@@ -50,19 +49,6 @@ KillMode=control-group
 ~~~
 
 示例中的 `<deployment_key>` 必须替换为当前模型服务部署的实际值。Agent 必须先完成 deployment_key 路由登记再启动 systemd 单元。用户主动停止监控时先停止该单元，防止 systemd 自动重新拉起监控进程，再使用 monitor-state.json 校验并精确处理当前进程。
-
-### 2.2 Gateway 接入时追加的单元配置
-
-Agent 需要接入 Boom Gateway 时，完成以下操作：
-
-Agent 从部署流程提供的受保护密钥参数中读取 Gateway 管理员 API key；读取成功后，Agent 创建凭据文件并配置 LoadCredential。如果没有该受保护密钥参数，停止 Gateway 接入配置。创建 `/etc/boom/credentials/gateway-admin-api-key`，文件权限设置为 `0600`，所有者设为受控的 systemd 管理账户（通常为 `root:root`）。通过安全文件写入接口写入 API key，不得把 key 放在命令行、manifest 或日志中；向 2.1 的同一个 systemd 单元追加配置：
-
-~~~ini
-LoadCredential=boom_gateway_admin_api_key:/etc/boom/credentials/gateway-admin-api-key
-Environment=VLLM_GATEWAY_ADMIN_USER_ID=admin
-~~~
-
-监控脚本只从 systemd 提供的 `$CREDENTIALS_DIRECTORY/boom_gateway_admin_api_key` 读取 API key。`VLLM_GATEWAY_ADMIN_USER_ID` 未设置时使用 `admin`。
 
 ## 3. 监控清单契约（monitor-manifest.json）
 
@@ -133,26 +119,6 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 
 ### 3.2 字段规则
 
-接入boom Gateway 是可选项。需要接入时，在监控清单契约顶层增加：
-
-~~~json
-{
-  "gateway": {
-    "enabled": true,
-    "base_url": "http://gateway-host:3000",
-    "poll_interval_seconds": 5,
-    "request_timeout_seconds": 5,
-    "deployments": [
-      {
-        "gateway_deployment_id": "deployment-d1",
-        "service_id": "decode-0",
-        "recovery_group": "decode-group"
-      }
-    ]
-  }
-}
-~~~
-
 - schema_version：清单格式版本；
 - deployment_key：本次部署的稳定标识，用于把事件路由到当前 Pi 会话；
 - deployment_dir：控制宿主机上当前模型服务部署的独立目录；多个可独立恢复的模型服务部署不得共用该目录，避免 monitor-state.json 和 events 相互覆盖；
@@ -161,10 +127,6 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；
 - `probe_interval_seconds` 控制基础全量巡检周期；
 - `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行 Docker、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
-- `gateway` 是可选增强配置；省略或将 `gateway.enabled` 设为 `false` 时，监控完全按原有内部探针运行；启用后也不会停止任何现有探针；
-- `gateway.base_url` 是控制宿主机可访问的 Boom Gateway origin，只允许不含路径、用户名、密码、查询参数和 fragment 的绝对 HTTP(S) 地址；
-- `gateway.poll_interval_seconds` 控制 `/dashboard/api/admin/models` 的轮询周期，`gateway.request_timeout_seconds` 控制单次管理请求等待时间，两者都必须大于 0；
-- `gateway.deployments` 使用 `gateway_deployment_id` 将 Gateway deployment 精确映射到现有 `service_id`；配置的 `recovery_group` 必须与该服务自身恢复组一致。不得只用 `model_name` 映射；
 - services：本次部署中需要持续观察的服务；
 - service_id：服务稳定标识；
 - role：服务角色，例如 master、worker、prefill、decode、proxy 或 mooncake；
@@ -182,7 +144,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 
 ### 3.3 清单变更与安全边界
 
-清单生成后，部署拓扑、容器、端口、设备、Gateway deployment 映射或原始启动命令发生变化时必须重新生成清单并重启监控。监控进程只读清单，不在运行期间修改清单。命令字段只保存经过部署验收或已部署完成的服务提供的确认的检查命令。命令结果、凭据和完整日志写入部署运行目录或脱敏日志，不写入清单；Gateway 返回的 `api_base` 写入事件前会移除用户信息、查询参数和 fragment。Pi Extension 默认在 Pi 会话期间监听 `0.0.0.0:8765`，并继续校验已登记的 deployment_key、incident_id 和事件路径；由于通知接口无认证，只允许在控制服务器可达的受控网络中使用，不得暴露到公网或其他不受信任网络。Pi 会话关闭时释放监听端口。
+清单生成后，部署拓扑、容器、端口、设备或原始启动命令发生变化时必须重新生成清单并重启监控。监控进程只读清单，不在运行期间修改清单。命令字段只保存经过部署验收或已部署完成的服务提供的确认的检查命令。命令结果、凭据和完整日志写入部署运行目录或脱敏日志，不写入清单；Pi Extension 默认在 Pi 会话期间监听 `0.0.0.0:8765`，并继续校验已登记的 deployment_key、incident_id 和事件路径；由于通知接口无认证，只允许在控制服务器可达的受控网络中使用，不得暴露到公网或其他不受信任网络。Pi 会话关闭时释放监听端口。
 
 ## 4. 故障事件处理
 
@@ -209,10 +171,6 @@ recovered / recovered_degraded / failed / waiting_for_user
 
 `signals` 列出已确认信号。Agent 结合 `observation`、可用的 `last_observation` 和 `evidence` 复核。若有 `probe_results`，可查看失败原因和 HTTP 状态码。收到 `probe_execution_error` 时，查看检查项、`kind`、确认次数、退出码和 stderr，先复核检查命令或 SSH、Docker 链路。确认错误出在本次生成的命令时，按第 5.1.2 节修正并复跑。遇到 HTTP `4xx` 时，优先复核地址、认证、请求参数或限流，取得服务故障证据后再决定是否重启。监控事件是事实证据，不是最终故障结论。单次探测不足以支持高风险恢复时，先补充检查。
 
-收到 `gateway_auto_disabled` 时，只能确认 Gateway 中对应 deployment 已满足 `enabled=false && auto_disabled=true` 并退出路由；`auto_disable_cause=unknown` 表示当前 `models` 接口不能区分主动健康检查和真实请求失败计数。Agent 先结合事件中已有的本地探针证据复核，证据不足时再按需读取 Gateway 请求日志，不得把自动摘流本身直接解释为某个容器、NPU 或软件根因。Gateway 已完成摘流时不重复隔离入口；Agent 只恢复并直接验收服务，不调用 Gateway 管理接口强制上线，Gateway 按现有 `auto_recovery_enabled` 和恢复阈值决定重新加入路由。
-
-Gateway 登录、超时、响应格式、deployment 缺失或映射异常连续三轮时，以 `probe_execution_error` 上报，表示 Gateway 观察链路持续不可用，不表示推理 deployment 已故障。此类事件和同恢复组的服务故障事件分开记录。
-
 事件文件由监控进程创建，并可能在 Agent 处理期间继续追加观测证据。Agent 必须遵守以下写入边界：
 
 - 将事件中由监控进程生成的标识、信号、观测和证据字段视为只读，不得删除或覆盖；
@@ -229,7 +187,7 @@ Gateway 登录、超时、响应格式、deployment 缺失或映射异常连续�
 | 进程退出 | 容器仍在运行但预期 vLLM 进程不存在；PID 启动时间和命令身份不匹配 | 在原容器、原节点按原命令恢复进程 | 反复退出或容器环境损坏时重建容器 |
 | 容器退出或 OOM | 容器状态为 exited、OOM 或非零退出；日志包含启动失败或 OOM | 先在原节点对仍存在且身份未变化的容器执行重启操作，等待进程、readiness、通信和业务验收；启动失败、再次退出、OOM 或容器配置不可信时，再按原镜像、挂载、设备和命令重建容器 | Docker、运行时或设备不可用时迁移节点 |
 | readiness 丢失 | 对外 API 端口或服务控制端口连续不可用；进程仍存在 | 隔离入口后重启或重建对应服务 | 真实请求仍失败时恢复进程组或角色组 |
-| 业务请求失败或卡死 | 清单配置的最小业务探针连续失败；真实用户流量失败由 Agent 结合日志、网关统计和真实 completion 复核 | 连续确认后按原拓扑恢复对应服务，不重放用户原始请求 | 仍无资源或通信进展时恢复角色组 |
+| 业务请求失败或卡死 | 清单配置的最小业务探针连续失败；真实用户流量失败由 Agent 结合日志和真实 completion 复核 | 连续确认后按原拓扑恢复对应服务，不重放用户原始请求 | 仍无资源或通信进展时恢复角色组 |
 | 分布式 rank 失效 | rank 数量不完整、通信端口断开、HCCL/TP/DP 错误；只有当前 vLLM-Ascend 版本、镜像和并行模式明确支持安全重加入时，才允许单 rank 恢复 | 默认按角色组恢复；不能只重启一个 rank 后报告成功 | 组重建失败或节点故障时迁移受影响组 |
 | KV connector 或 Mooncake 异常 | connector 初始化、注册、KV 获取/发送或远端 engine 查询失败 | 重建受影响的 P/D 角色组或 KV 服务 | P/D 重新注册失败时迁移角色组 |
 | Proxy 异常 | Proxy 进程退出、入口端口不可用或后端列表丢失 | 只重建 Proxy，保留健康的 P/D 和 KV 服务 | 真实请求仍失败时重新检查后端组 |
