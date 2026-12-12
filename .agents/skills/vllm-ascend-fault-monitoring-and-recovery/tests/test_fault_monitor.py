@@ -265,6 +265,78 @@ class FaultProbeTests(unittest.TestCase):
                 observation, _ = _service_probe(executor, self.service())
                 self.assertEqual(_signals(observation), expected)
 
+    def test_bare_metal_probe_runs_host_commands_without_docker(self) -> None:
+        service = {
+            "service_id": "decode-0",
+            "deployment_mode": "bare_metal",
+            "host": "node-a",
+            "process_check_command": ["pgrep", "-af", "[v]llm"],
+            "readiness_command": ["curl", "--fail", "http://127.0.0.1:8000/health"],
+            "npu_command": ["npu-smi", "info"],
+            "log_check_command": ["sh", "-c", "! journalctl -u vllm-decode.service"],
+        }
+        executor = Mock(spec=RemoteExecutor)
+        executor.run.side_effect = [
+            CommandResult(0, "123 vllm", ""),
+            CommandResult(0, "", ""),
+            CommandResult(0, "Health : OK", ""),
+            CommandResult(0, "", ""),
+        ]
+
+        observation, _ = _service_probe(executor, service)
+
+        self.assertEqual(observation["deployment_mode"], "bare_metal")
+        self.assertEqual(observation["container_status"], "not_applicable")
+        self.assertTrue(observation["process_present"])
+        self.assertTrue(observation["readiness_ok"])
+        self.assertTrue(observation["npu_healthy"])
+        self.assertFalse(observation["log_error"])
+        self.assertNotIn("docker_inspect", observation["probe_results"])
+        self.assertEqual(
+            [call.args[1] for call in executor.run.call_args_list],
+            [
+                ["pgrep", "-af", "[v]llm"],
+                ["curl", "--fail", "http://127.0.0.1:8000/health"],
+                ["npu-smi", "info"],
+                ["sh", "-c", "! journalctl -u vllm-decode.service"],
+            ],
+        )
+        self.assertEqual(_signals(observation), [])
+
+    def test_bare_metal_process_absence_is_a_process_fault(self) -> None:
+        service = {
+            "service_id": "decode-0",
+            "deployment_mode": "bare_metal",
+            "host": "node-a",
+            "process_check_command": ["pgrep", "-af", "[v]llm"],
+        }
+        executor = Mock(spec=RemoteExecutor)
+        executor.run.return_value = CommandResult(1, "", "")
+
+        observation, _ = _service_probe(executor, service)
+
+        self.assertEqual(
+            observation["probe_results"]["process"]["kind"], "process_not_found"
+        )
+        self.assertFalse(observation["process_present"])
+        self.assertEqual(_signals(observation), ["process_missing"])
+
+    def test_bare_metal_ssh_failure_is_not_process_absence(self) -> None:
+        service = {
+            "service_id": "decode-0",
+            "deployment_mode": "bare_metal",
+            "host": "node-a",
+            "process_check_command": ["pgrep", "-af", "[v]llm"],
+        }
+        executor = Mock(spec=RemoteExecutor)
+        executor.run.return_value = CommandResult(255, "", "connection closed")
+
+        observation, _ = _service_probe(executor, service)
+
+        self.assertEqual(observation["probe_results"]["process"]["kind"], "ssh_failed")
+        self.assertIsNone(observation["process_present"])
+        self.assertEqual(_signals(observation), [])
+
     def test_oom_incident_only_publishes_confirmed_signals(self) -> None:
         service = self.service(readiness_command=["curl", "-f", "http://localhost/health"])
         with tempfile.TemporaryDirectory() as directory:
@@ -368,7 +440,7 @@ class FaultMonitorTests(unittest.TestCase):
             ["readiness_failed", "service_log_error", "business_failed"],
         )
 
-    def test_process_check_command_must_target_container(self) -> None:
+    def test_manifest_deployment_mode_selects_process_check_scope(self) -> None:
         validate_manifest(
             {
                 "services": [
@@ -387,6 +459,18 @@ class FaultMonitorTests(unittest.TestCase):
                 ]
             }
         )
+        validate_manifest(
+            {
+                "services": [
+                    {
+                        "service_id": "decode-0",
+                        "deployment_mode": "bare_metal",
+                        "host": "node-a",
+                        "process_check_command": ["pgrep", "-af", "[v]llm"],
+                    }
+                ]
+            }
+        )
         with self.assertRaises(ValueError):
             validate_manifest(
                 {
@@ -395,6 +479,26 @@ class FaultMonitorTests(unittest.TestCase):
                             "service_id": "decode-0",
                             "container": "decode-0",
                             "process_check_command": ["pgrep", "-af", "vllm"],
+                        }
+                    ]
+                }
+            )
+
+        with self.assertRaises(ValueError):
+            validate_manifest(
+                {
+                    "services": [
+                        {
+                            "service_id": "decode-0",
+                            "deployment_mode": "bare_metal",
+                            "process_check_command": [
+                                "docker",
+                                "exec",
+                                "decode-0",
+                                "pgrep",
+                                "-af",
+                                "vllm",
+                            ],
                         }
                     ]
                 }

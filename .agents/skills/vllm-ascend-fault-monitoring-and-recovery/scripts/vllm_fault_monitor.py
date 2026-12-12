@@ -37,12 +37,24 @@ UNKNOWN_PROBE_CONFIRMATIONS = 3
 PROBE_EXECUTION_ERROR = "probe_execution_error"
 DEFAULT_PROBE_INTERVAL_SECONDS = 30.0
 DEFAULT_BUSINESS_PROBE_INTERVAL_SECONDS = 600.0
+DEFAULT_DEPLOYMENT_MODE = "container"
+CONTAINER_DEPLOYMENT_MODE = "container"
+BARE_METAL_DEPLOYMENT_MODE = "bare_metal"
+SUPPORTED_DEPLOYMENT_MODES = {
+    CONTAINER_DEPLOYMENT_MODE,
+    BARE_METAL_DEPLOYMENT_MODE,
+}
 PROBE_EXECUTION_ERROR_KINDS = {
     "command_execution_failed",
     "curl_execution_failed",
     "shell_syntax_error",
 }
-PERSISTENT_UNKNOWN_KINDS = {"command_timeout", "ssh_failed", "process_check_failed"}
+PERSISTENT_UNKNOWN_KINDS = {
+    "command_timeout",
+    "http_timeout",
+    "ssh_failed",
+    "process_check_failed",
+}
 HARD_SIGNALS = {
     "ssh_unreachable",
     "container_exited",
@@ -186,6 +198,10 @@ def _recovery_group(service: Mapping[str, Any]) -> str:
     return str(service.get("recovery_group") or service_id)
 
 
+def _deployment_mode(service: Mapping[str, Any]) -> str:
+    return str(service.get("deployment_mode") or DEFAULT_DEPLOYMENT_MODE).strip().lower()
+
+
 def validate_manifest(manifest: Mapping[str, Any]) -> None:
     services = manifest.get("services")
     if not isinstance(services, list):
@@ -205,23 +221,41 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
         if not isinstance(service, Mapping):
             raise ValueError("each service in manifest must be an object")
         service_id = str(service.get("service_id") or service.get("container") or "unknown")
+        deployment_mode = _deployment_mode(service)
+        if deployment_mode not in SUPPORTED_DEPLOYMENT_MODES:
+            raise ValueError(
+                "service "
+                f"{service_id} deployment_mode must be one of "
+                f"{sorted(SUPPORTED_DEPLOYMENT_MODES)}"
+            )
         container = str(service.get("container") or "")
         command = _command(service.get("process_check_command"))
-        if not container or command is None:
+        if command is None:
+            raise ValueError(f"service {service_id} requires process_check_command")
+        if deployment_mode == CONTAINER_DEPLOYMENT_MODE:
+            if not container:
+                raise ValueError(f"service {service_id} requires container")
+            if len(command) < 3 or command[0] != "docker":
+                raise ValueError(
+                    f"service {service_id} process_check_command must be container-scoped"
+                )
+            if command[1] not in {"exec", "top"} or command[2] != container:
+                raise ValueError(
+                    f"service {service_id} process_check_command must target {container}"
+                )
+        elif command[0] == "docker":
             raise ValueError(
-                f"service {service_id} requires process_check_command and container"
-            )
-        if len(command) < 3 or command[0] != "docker":
-            raise ValueError(
-                f"service {service_id} process_check_command must be container-scoped"
-            )
-        if command[1] not in {"exec", "top"} or command[2] != container:
-            raise ValueError(
-                f"service {service_id} process_check_command must target {container}"
+                f"service {service_id} bare_metal process_check_command must run on the host"
             )
 
+
 def _probe_details(
-    name: str, command: Sequence[str], result: CommandResult, elapsed_ms: int
+    name: str,
+    command: Sequence[str],
+    result: CommandResult,
+    elapsed_ms: int,
+    *,
+    deployment_mode: str = DEFAULT_DEPLOYMENT_MODE,
 ) -> dict[str, Any]:
     outcome, kind = ("ok", "ok") if result.ok else ("failed", "check_failed")
     http_status = None
@@ -249,6 +283,8 @@ def _probe_details(
             outcome, kind = "failed", "http_5xx" if http_status >= 500 else "http_4xx"
         elif result.returncode in {1, 2, 3, 4, 23, 26, 27, 48, 77}:
             outcome, kind = "unknown", "curl_execution_failed"
+        elif name == "business_probe" and result.returncode == 28:
+            outcome, kind = "unknown", "http_timeout"
         elif not result.ok:
             kind = CURL_FAILURES.get(result.returncode, "http_check_failed")
         elif name == "business_probe":
@@ -259,9 +295,17 @@ def _probe_details(
             if isinstance(response, dict) and response.get("error") is not None:
                 outcome, kind = "failed", "business_response_error"
     elif name == "process" and not result.ok:
-        # A failed docker top cannot prove absence. For docker exec, only a clean
-        # negative check (e.g. pgrep exiting 1) is evidence of a missing process.
-        if command[1] != "exec" or result.returncode != 1 or result.stderr.strip():
+        # A failed docker top cannot prove absence. For process checks, only a
+        # clean negative result (e.g. pgrep exiting 1) proves the process is missing.
+        valid_missing = result.returncode == 1 and not result.stderr.strip()
+        if deployment_mode == CONTAINER_DEPLOYMENT_MODE:
+            valid_missing = (
+                len(command) > 1
+                and command[0] == "docker"
+                and command[1] == "exec"
+                and valid_missing
+            )
+        if not valid_missing:
             outcome, kind = "unknown", "process_check_failed"
         else:
             kind = "process_not_found"
@@ -286,14 +330,20 @@ def _service_probe(
 ) -> tuple[dict[str, Any], list[str]]:
     service_id = str(service.get("service_id") or service.get("container") or "unknown")
     host = _host(service)
+    deployment_mode = _deployment_mode(service)
     container = str(service.get("container") or "")
     probe_results: dict[str, dict[str, Any]] = {}
     observation: dict[str, Any] = {
         "service_id": service_id,
         "host": host,
+        "deployment_mode": deployment_mode,
         "container": container,
         "ssh_reachable": True,
-        "container_status": "unknown",
+        "container_status": (
+            "unknown"
+            if deployment_mode == CONTAINER_DEPLOYMENT_MODE
+            else "not_applicable"
+        ),
         "process_present": None,
         "readiness_ok": None,
         "npu_healthy": None,
@@ -303,14 +353,30 @@ def _service_probe(
     }
     evidence: list[str] = []
 
-    if not host or not container:
-        observation["probe_error"] = "manifest missing host or container"
-        return observation, ["manifest_missing_host_or_container"]
+    if not host or (
+        deployment_mode == CONTAINER_DEPLOYMENT_MODE and not container
+    ):
+        observation["probe_error"] = (
+            "manifest missing host or container"
+            if deployment_mode == CONTAINER_DEPLOYMENT_MODE
+            else "manifest missing host"
+        )
+        return observation, [
+            "manifest_missing_host_or_container"
+            if deployment_mode == CONTAINER_DEPLOYMENT_MODE
+            else "manifest_missing_host"
+        ]
 
     def run_probe(name: str, command: Sequence[str]) -> CommandResult:
         start = time.monotonic()
         result = executor.run(host, command)
-        detail = _probe_details(name, command, result, int((time.monotonic() - start) * 1000))
+        detail = _probe_details(
+            name,
+            command,
+            result,
+            int((time.monotonic() - start) * 1000),
+            deployment_mode=deployment_mode,
+        )
         probe_results[name] = detail
         status = f" http={detail['http_status']}" if "http_status" in detail else ""
         summary = f"{name}: {detail['kind']} rc={result.returncode}{status}"
@@ -326,32 +392,33 @@ def _service_probe(
             LOGGER.warning("inconclusive probe for %s (%s): %s", service_id, host, summary)
         return result
 
-    inspect = run_probe(
-        "docker_inspect",
-        [
-            "docker",
-            "inspect",
-            "--format",
-            "{{.State.Status}}\t{{.State.OOMKilled}}\t{{.State.ExitCode}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}",
-            container,
-        ],
-    )
-    inspect_details = probe_results["docker_inspect"]
-    if inspect_details["kind"] == "ssh_failed":
-        observation["ssh_reachable"] = False
-        return observation, evidence
+    if deployment_mode == CONTAINER_DEPLOYMENT_MODE:
+        inspect = run_probe(
+            "docker_inspect",
+            [
+                "docker",
+                "inspect",
+                "--format",
+                "{{.State.Status}}\t{{.State.OOMKilled}}\t{{.State.ExitCode}}\t{{if .State.Health}}{{.State.Health.Status}}{{end}}",
+                container,
+            ],
+        )
+        inspect_details = probe_results["docker_inspect"]
+        if inspect_details["kind"] == "ssh_failed":
+            observation["ssh_reachable"] = False
+            return observation, evidence
 
-    if inspect_details["outcome"] == "unknown":
-        observation["ssh_reachable"] = None
-    elif not inspect.ok:
-        error = (inspect.stderr + inspect.stdout).lower()
-        missing = "no such object" in error or "no such container" in error
-        observation["container_status"] = "not_found" if missing else "docker_runtime_error"
-    else:
-        parts = inspect.stdout.strip().split("\t")
-        observation["container_status"] = parts[0] if parts else "unknown"
-        observation["oom_killed"] = len(parts) > 1 and parts[1].lower() == "true"
-        observation["exit_code"] = parts[2] if len(parts) > 2 else ""
+        if inspect_details["outcome"] == "unknown":
+            observation["ssh_reachable"] = None
+        elif not inspect.ok:
+            error = (inspect.stderr + inspect.stdout).lower()
+            missing = "no such object" in error or "no such container" in error
+            observation["container_status"] = "not_found" if missing else "docker_runtime_error"
+        else:
+            parts = inspect.stdout.strip().split("\t")
+            observation["container_status"] = parts[0] if parts else "unknown"
+            observation["oom_killed"] = len(parts) > 1 and parts[1].lower() == "true"
+            observation["exit_code"] = parts[2] if len(parts) > 2 else ""
 
     for name, command_key, observation_key in (
         ("process", "process_check_command", "process_present"),
@@ -363,7 +430,11 @@ def _service_probe(
         if name == "business_probe" and not include_business_probe:
             continue
         command = _command(service.get(command_key))
-        if command is None or (name == "process" and observation["container_status"] != "running"):
+        if command is None or (
+            name == "process"
+            and deployment_mode == CONTAINER_DEPLOYMENT_MODE
+            and observation["container_status"] != "running"
+        ):
             continue
         run_probe(name, command)
         outcome = probe_results[name]["outcome"]
@@ -375,16 +446,20 @@ def _service_probe(
 
 def _signals(observation: Mapping[str, Any]) -> list[str]:
     signals: list[str] = []
+    deployment_mode = str(
+        observation.get("deployment_mode") or DEFAULT_DEPLOYMENT_MODE
+    )
     if observation.get("ssh_reachable") is False:
         signals.append("ssh_unreachable")
-    if observation.get("container_status") in {"exited", "created", "dead", "not_found"}:
-        signals.append("container_exited")
-    if observation.get("container_status") in {"paused", "restarting"}:
-        signals.append("container_not_running")
-    if observation.get("oom_killed") is True:
-        signals.append("oom_killed")
-    if observation.get("container_status") == "docker_runtime_error":
-        signals.append("docker_runtime_error")
+    if deployment_mode == CONTAINER_DEPLOYMENT_MODE:
+        if observation.get("container_status") in {"exited", "created", "dead", "not_found"}:
+            signals.append("container_exited")
+        if observation.get("container_status") in {"paused", "restarting"}:
+            signals.append("container_not_running")
+        if observation.get("oom_killed") is True:
+            signals.append("oom_killed")
+        if observation.get("container_status") == "docker_runtime_error":
+            signals.append("docker_runtime_error")
     if observation.get("process_present") is False:
         signals.append("process_missing")
     if observation.get("readiness_ok") is False:

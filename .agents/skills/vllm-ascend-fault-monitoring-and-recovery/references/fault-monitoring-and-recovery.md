@@ -25,11 +25,24 @@
 
 存在多个能够独立停止、重建和验收的模型服务部署时，对每个模型服务部署分别执行以下步骤。每个模型服务部署使用独立的 `deployment_key`、部署目录、monitor-manifest.json 和 systemd 单元；同一模型服务部署内部必须共同恢复的 Master/Worker 或 Prefill/Decode/Proxy/Mooncake 作为服务组件继续放在同一份清单的 `services` 数组中。多个模型服务部署可以运行在同一台控制宿主机并共享监控脚本和 Pi 通知地址，但 monitor-state.json、events、deployment_report.json 和 commands.log 必须按 deployment_key 隔离。
 
-1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的节点、容器、recovery_group、基于实机进程身份生成的必填容器内进程检查命令、readiness、NPU 和可选日志/业务探针命令；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
+1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的 deployment_mode、节点、容器或裸机进程、recovery_group、基于实机进程身份生成的必填进程检查命令、readiness、NPU 和可选日志/业务探针命令；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
 2. 调用 Pi Extension 的 vllm_fault_register_deployment 注册 deployment_key 到当前 Pi 会话；从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
-3. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；
+3. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；监控单元只管理监控进程，不代表被监控的裸机服务必须由 systemd 管理；
 4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
 5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。
+
+### 1.4 Pi Extension 的单会话监听限制
+
+当前 `.pi/extensions/vllm-fault-events.ts` 在每个 Pi 会话中尝试监听固定的 `0.0.0.0:8765`。第一个成功监听的 Pi 会话拥有该端口；后续 Pi 会话由于端口已占用会进入非监听模式，不能接收故障事件。扩展的 `routes` 路由表和 `currentContext` 也只存在于当前 Pi 进程内存中，不能跨会话共享。
+
+因此：
+
+- 一个 Pi 会话可以通过多次调用 `vllm_fault_register_deployment` 登记多个 deployment_key；
+- 不能在后续 Pi 会话中登记 deployment_key 后，期待同一个 `agent_notify.endpoint` 自动把事件转发到后续会话；
+- 初始化或会话恢复时，必须从监控进程可达的 `/health` 确认监听会话状态、`session_id` 和 `deployment_keys`，确认目标 deployment_key 已登记后才能启动监控单元；
+- 需要切换监听会话时，先停止或关闭原 Pi 会话以释放 `8765`，再在新会话重新登记全部 deployment_key，并重新确认 `/health`；
+- 如果 `8765` 已被占用但无法确认监听会话归属，必须停止监控初始化或恢复流程并提示用户处理会话冲突，不能直接启动监控单元；
+- Pi 会话关闭后，原会话中的内存路由和去重状态都会丢失。新会话接管时必须重新登记 deployment_key，并按第 7 章对账 `events/` 中的未解决事件。
 
 ## 2. systemd 监控单元
 
@@ -75,6 +88,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
   "services": [
     {
       "service_id": "decode-0",
+      "deployment_mode": "container",
       "role": "decode",
       "host": "npu-node-a",
       "container": "decode-0",
@@ -117,34 +131,72 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 }
 ~~~
 
+裸机服务不填写 `container`，直接生成宿主机上的进程探测命令：
+
+~~~json
+{
+  "service_id": "decode-0",
+  "deployment_mode": "bare_metal",
+  "role": "decode",
+  "host": "npu-node-a",
+  "recovery_group": "decode-group",
+  "process_check_command": [
+    "pgrep",
+    "-af",
+    "[v]llm"
+  ],
+  "readiness_command": [
+    "curl",
+    "--fail",
+    "--silent",
+    "--show-error",
+    "--max-time",
+    "5",
+    "http://127.0.0.1:8000/health"
+  ],
+  "npu_command": [
+    "npu-smi",
+    "info"
+  ],
+  "log_check_command": [
+    "sh",
+    "-c",
+    "! journalctl -u vllm-decode.service --since '30 seconds ago' | grep -E 'ERROR|Traceback|HCCL error'"
+  ],
+  "depends_on": [],
+  "recovery_scope": "service"
+}
+~~~
+
 ### 3.2 字段规则
 
 - schema_version：清单格式版本；
 - deployment_key：本次部署的稳定标识，用于把事件路由到当前 Pi 会话；
-- deployment_dir：控制宿主机上当前模型服务部署的独立目录；多个可独立恢复的模型服务部署不得共用该目录，避免 monitor-state.json 和 events 相互覆盖；
+- `deployment_mode`：服务部署形态，支持 `container` 和 `bare_metal`；省略时兼容旧清单并按 `container` 处理。该字段按服务配置，同一部署可以包含不同部署形态的服务；
+- deployment_dir：控制宿主机上当前模型服务部署的独立目录。未指定时默认使用 `/data/boom/deployment/<deployment_key>`；用户指定其他目录时使用用户指定的绝对路径。多个可独立恢复的模型服务部署不得共用该目录，避免 monitor-state.json 和 events 相互覆盖；
 - control_host.ssh_target：Agent 从 Pi 容器通过 SSH 读取事件和部署资料时使用的目标；
-- agent_notify.endpoint：监控进程向 Pi Extension 上报事件的 HTTP 地址，必须是监控进程可送达的地址。Pi Extension 在 Pi 会话期间固定监听 `0.0.0.0:8765`；清单默认使用控制宿主机可达的 Pi 所在机器实际 IP，例如 `http://192.168.1.100:8765/v1/fault-events`，不得把监听地址 `0.0.0.0` 写入 endpoint。直连不可达时，才使用 Pi 主动建立的 SSH 反向隧道，并把 endpoint 配置为控制宿主机上的隧道落点。通知接口无认证，只适用于受控网络，不得暴露到公网或其他不受信任网络；
+- agent_notify.endpoint：监控进程向 Pi Extension 上报事件的 HTTP 地址，必须是监控进程可送达的地址。Pi Extension 在拥有监听器的 Pi 会话期间固定监听 `0.0.0.0:8765`；清单默认使用控制宿主机可达的 Pi 所在机器实际 IP，例如 `http://192.168.1.100:8765/v1/fault-events`，不得把监听地址 `0.0.0.0` 写入 endpoint。直连不可达时，才使用 Pi 主动建立的 SSH 反向隧道，并把 endpoint 配置为控制宿主机上的隧道落点。后续 Pi 会话不能复用同一监听端口，必须切换端口所有权并重新登记路由后才能接管。通知接口无认证，只适用于受控网络，不得暴露到公网或其他不受信任网络；
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；
 - `probe_interval_seconds` 控制基础全量巡检周期；
-- `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行 Docker、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
+- `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行部署形态对应的状态检查、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
 - services：本次部署中需要持续观察的服务；
 - service_id：服务稳定标识；
 - role：服务角色，例如 master、worker、prefill、decode、proxy 或 mooncake；
 - host：服务所在目标宿主机的 SSH 目标；
-- container：精确容器名；
+- container：`deployment_mode=container` 时的精确容器名；`deployment_mode=bare_metal` 时省略；
 - recovery_group：最小恢复单元的稳定标识；同一 rank 组或角色组应使用相同值；单服务使用自身 service_id；
-- `process_check_command` 是必填的容器内进程检查命令数组，以 `docker exec <container>` 或 `docker top <container>` 开头。监控进程通过 SSH 在目标宿主机执行该命令。将 `<verified-process-pattern>` 替换为本次部署实机核实的模型路径和参数。使用 `pgrep -f` 时，搜索表达式会出现在探针自身的命令行中，必须把其中一个有辨识度的字符改写为等价字符类以避免自匹配，例如将真实进程特征 `w8a8` 写成 `w8a[8]`：该正则仍能匹配真实的 `w8a8`，但不会匹配探针命令行中的字面量 `w8a[8]`。使用 `docker exec` 检查时，未找到匹配进程应返回 `1`，且 stderr 为空；
-- `readiness_command` 只对自身监听 API 端口的服务配置，使用部署验收通过的命令；
+- `process_check_command` 是必填的进程检查命令数组。`deployment_mode=container` 时必须以 `docker exec <container>` 或 `docker top <container>` 开头；`deployment_mode=bare_metal` 时直接在目标宿主机执行，例如 `pgrep -af '[v]llm'`。监控进程通过 SSH 在目标宿主机执行该命令。将 `<verified-process-pattern>` 替换为本次部署实机核实的模型路径和参数。使用 `pgrep -f` 时，搜索表达式会出现在探针自身的命令行中，必须把其中一个有辨识度的字符改写为等价字符类以避免自匹配，例如将真实进程特征 `w8a8` 写成 `w8a[8]`：该正则仍能匹配真实的 `w8a8`，但不会匹配探针命令行中的字面量 `w8a[8]`。进程检查返回 `1` 且 stderr 为空时，表示进程不存在；其他无法确认进程状态的错误按 `probe_execution_error` 处理；
+- `readiness_command` 只对自身监听 API 端口的服务配置，使用部署验收通过的命令；命令在目标宿主机执行，容器服务可以使用宿主机映射端口或显式使用 `docker exec`；
 - npu_command：NPU 健康检查命令；只检查该服务实际占用的卡，不检查同节点其他服务占用的卡，避免其他服务的卡故障误报本服务；卡号和数量取自该服务部署时的设备分配（如 --device 挂载的 davinci 卡号）；示例形态（服务占用 0、1 两张卡）：`test "$(npu-smi info | grep -cE '^\| +(0|1) .*OK')" -eq 2`；
-- log_check_command：可选的日志检查命令；命令退出码为 0 表示最近窗口没有匹配错误，非 0 表示发现日志错误或检查失败；不包含 KV connector 专用判断；
-- `business_probe_command` 在部署的入口服务上配置，使用本次验收通过的最小业务请求。普通多机直连 Master 的 OpenAI API，PD 分离经 Proxy 检查完整链路。该探测按 `business_probe_interval_seconds` 降频执行，避免长上下文或真实推理请求每轮重复占用服务计算资源。非流式探针直接调用 `curl` 时，保留 JSON 正文供监控识别 `error`。
+- log_check_command：可选的日志检查命令；命令退出码为 0 表示最近窗口没有匹配错误，非 0 表示发现日志错误或检查失败；容器服务可使用 `docker logs`，裸机服务可使用 `journalctl` 或日志文件；不包含 KV connector 专用判断；
+- `business_probe_command` 在部署的入口服务上配置，使用本次验收通过的最小业务请求。普通多机直连 Master 的 OpenAI API，PD 分离经 Proxy 检查完整链路。该探测按 `business_probe_interval_seconds` 降频执行，避免长上下文或真实推理请求每轮重复占用服务计算资源。非流式探针直接调用 `curl` 时，保留 JSON 正文供监控识别 `error`。业务探针的 `curl` 返回 `28` 时记录为 `outcome=unknown、kind=http_timeout`，按 `probe_execution_error`处理。
 - Agent 为 `readiness_command` 或 `business_probe_command` 生成直接调用 `curl` 的命令时，必须在命令数组中加入 `"--write-out", "\\nhttp=%{http_code}\\n"`，在标准输出的独立末行打印 HTTP 状态码。
-- depends_on：服务依赖，值可以是依赖服务的 service_id、container 或 recovery_group；上游事件处于 processing 时，下游软信号只记录、不重复通知 Agent；
+- depends_on：服务依赖，值可以是依赖服务的 service_id、container、进程标识或 recovery_group；上游事件处于 processing 时，下游软信号只记录、不重复通知 Agent；
 - recovery_scope：Agent 选择恢复范围时使用的部署事实。
 
 ### 3.3 清单变更与安全边界
 
-清单生成后，部署拓扑、容器、端口、设备或原始启动命令发生变化时必须重新生成清单并重启监控。监控进程只读清单，不在运行期间修改清单。命令字段只保存经过部署验收或已部署完成的服务提供的确认的检查命令。命令结果、凭据和完整日志写入部署运行目录或脱敏日志，不写入清单；Pi Extension 默认在 Pi 会话期间监听 `0.0.0.0:8765`，并继续校验已登记的 deployment_key、incident_id 和事件路径；由于通知接口无认证，只允许在控制服务器可达的受控网络中使用，不得暴露到公网或其他不受信任网络。Pi 会话关闭时释放监听端口。
+清单生成后，部署拓扑、容器、端口、设备或原始启动命令发生变化时必须重新生成清单并重启监控。监控进程只读清单，不在运行期间修改清单。命令字段只保存经过部署验收或已部署完成的服务提供的确认的检查命令。命令结果、凭据和完整日志写入部署运行目录或脱敏日志，不写入清单；Pi Extension 默认由第一个成功绑定的 Pi 会话监听 `0.0.0.0:8765`，并继续校验已登记的 deployment_key、incident_id 和事件路径；后续 Pi 会话不能监听同一端口，路由表也不会跨会话复制。由于通知接口无认证，只允许在控制服务器可达的受控网络中使用，不得暴露到公网或其他不受信任网络。拥有监听器的 Pi 会话关闭时释放监听端口。
 
 ## 4. 故障事件处理
 
@@ -152,10 +204,10 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 
 1. 通过 control_host 的 SSH 读取 events/incident-<incident_id>.json；
 2. 读取 monitor-manifest.json、deployment_report.json 和 commands.log；
-3. 通过 SSH 重新检查服务、容器、进程、端口、NPU、日志和通信；
+3. 通过 SSH 重新检查服务、deployment_mode、容器或进程、端口、NPU、日志和通信；
 4. 判断故障类型和影响范围；
 5. 选择恢复动作；
-6. 通过 SSH/Docker 执行恢复；
+6. 通过 SSH 按 deployment_mode 执行恢复；
 7. 通过 readiness、通信、模型身份和真实 completion 验收；
 8. 更新同一个 incident 文件的 diagnosis、recovery、validation 和 status。
 
@@ -169,12 +221,12 @@ processing
 recovered / recovered_degraded / failed / waiting_for_user
 ~~~
 
-`signals` 列出已确认信号。Agent 结合 `observation`、可用的 `last_observation` 和 `evidence` 复核。若有 `probe_results`，可查看失败原因和 HTTP 状态码。收到 `probe_execution_error` 时，查看检查项、`kind`、确认次数、退出码和 stderr，先复核检查命令或 SSH、Docker 链路。确认错误出在本次生成的命令时，按第 5.1.2 节修正并复跑。遇到 HTTP `4xx` 时，优先复核地址、认证、请求参数或限流，取得服务故障证据后再决定是否重启。监控事件是事实证据，不是最终故障结论。单次探测不足以支持高风险恢复时，先补充检查。
+`signals` 列出已确认信号。Agent 结合 `observation`、可用的 `last_observation` 和 `evidence` 复核。若有 `probe_results`，可查看失败原因和 HTTP 状态码。收到 `probe_execution_error` 时，查看检查项、`kind`、确认次数、退出码和 stderr，先复核检查命令或 SSH、部署形态对应的执行链路。确认错误出在本次生成的命令时，按第 5.1.2 节修正并复跑。遇到 HTTP `4xx` 时，优先复核地址、认证、请求参数或限流，取得服务故障证据后再决定是否重启。监控事件是事实证据，不是最终故障结论。单次探测不足以支持高风险恢复时，先补充检查。业务探针超时时 Agent 必须结合并发请求量、排队、readiness、进程、NPU、日志和通信状态复核原因；证据指向暂时性高业务量且基础状态健康时，记录为高负载导致的超时，不执行重启，总结完成并在后续业务检查时重新判断。
 
 事件文件由监控进程创建，并可能在 Agent 处理期间继续追加观测证据。Agent 必须遵守以下写入边界：
 
 - 将事件中由监控进程生成的标识、信号、观测和证据字段视为只读，不得删除或覆盖；
-- Agent开始处理时将 `status` 改为 `processing`，并只补充`diagnosis`（故障判断及依据：结论、指向本事件 `evidence` 条目的证据引用、排除的假设）、`recovery`（恢复执行记录：选择的恢复策略与范围、尝试次数、实际执行的动作、SSH/Docker 操作及结果、是否使用备用节点）和 `validation`（验收记录：readiness、通信、模型身份和真实 completion 的逐项验收结果）；
+- Agent开始处理时将 `status` 改为 `processing`，并只补充`diagnosis`（故障判断及依据：结论、指向本事件 `evidence` 条目的证据引用、排除的假设）、`recovery`（恢复执行记录：选择的恢复策略与范围、尝试次数、实际执行的动作、SSH 和部署形态对应的操作及结果、是否使用备用节点）和 `validation`（验收记录：readiness、通信、模型身份和真实 completion 的逐项验收结果）；
 - 每次写回前重新读取最新事件，合并并保留监控进程已经追加的字段和证据；
 - 完成验收后将 `status` 改为 `recovered`、`recovered_degraded`、`failed` 或 `waiting_for_user`。仍需用户处理的事项写入 `diagnosis`；`failed` 和 `waiting_for_user` 表示故障尚未解决，同组同类事件继续追加证据；状态为 `recovered` 或 `recovered_degraded` 后，该类故障再次出现时会新建事件。
 
@@ -184,15 +236,15 @@ recovered / recovered_degraded / failed / waiting_for_user
 
 | 故障类型 | 检测信号和确认条件 | 默认恢复策略 | 升级条件 |
 |---|---|---|---|
-| 进程退出 | 容器仍在运行但预期 vLLM 进程不存在；PID 启动时间和命令身份不匹配 | 在原容器、原节点按原命令恢复进程 | 反复退出或容器环境损坏时重建容器 |
+| 进程退出 | 容器或裸机节点上预期 vLLM 进程不存在；PID 启动时间和命令身份不匹配 | 按 deployment_mode 在原容器或原节点按原命令恢复进程 | 反复退出、容器环境损坏或裸机进程启动环境损坏时重建服务 |
 | 容器退出或 OOM | 容器状态为 exited、OOM 或非零退出；日志包含启动失败或 OOM | 先在原节点对仍存在且身份未变化的容器执行重启操作，等待进程、readiness、通信和业务验收；启动失败、再次退出、OOM 或容器配置不可信时，再按原镜像、挂载、设备和命令重建容器 | Docker、运行时或设备不可用时迁移节点 |
 | readiness 丢失 | 对外 API 端口或服务控制端口连续不可用；进程仍存在 | 隔离入口后重启或重建对应服务 | 真实请求仍失败时恢复进程组或角色组 |
-| 业务请求失败或卡死 | 清单配置的最小业务探针连续失败；真实用户流量失败由 Agent 结合日志和真实 completion 复核 | 连续确认后按原拓扑恢复对应服务，不重放用户原始请求 | 仍无资源或通信进展时恢复角色组 |
+| 业务请求失败、超时或卡死 | 清单配置的最小业务探针连续失败或超时；真实用户流量失败由 Agent 结合负载、日志和真实 completion 复核；超时本身不是服务故障结论 | 先区分暂时性高业务量、探针异常和真实服务故障；高业务量且基础状态健康时记录原因、等待自愈且不重启，只有取得独立服务故障证据后才按原拓扑恢复对应服务 | 负载下降后仍持续失败，或 readiness、进程、NPU、通信、日志异常、服务无请求进展时恢复角色组 |
 | 分布式 rank 失效 | rank 数量不完整、通信端口断开、HCCL/TP/DP 错误；只有当前 vLLM-Ascend 版本、镜像和并行模式明确支持安全重加入时，才允许单 rank 恢复 | 默认按角色组恢复；不能只重启一个 rank 后报告成功 | 组重建失败或节点故障时迁移受影响组 |
 | KV connector 或 Mooncake 异常 | connector 初始化、注册、KV 获取/发送或远端 engine 查询失败 | 重建受影响的 P/D 角色组或 KV 服务 | P/D 重新注册失败时迁移角色组 |
 | Proxy 异常 | Proxy 进程退出、入口端口不可用或后端列表丢失 | 只重建 Proxy，保留健康的 P/D 和 KV 服务 | 真实请求仍失败时重新检查后端组 |
 | 网络或 SSH 不可达 | SSH、数据面 IP、通信端口或网卡连续不可达 | 连续确认后隔离故障端点并等待或迁移 | 节点持续不可达时迁移 |
-| NPU 或宿主机不健康 | npu-smi 健康异常、设备丢失、驱动或 HCCL 报错；SSH 失败、Docker/Ascend 运行时不可用或关键目录不可读 | 隔离故障设备或宿主机，不执行自动芯片 reset | 使用已预检的备用节点迁移；无备用节点时按本文件第 5.3 节自主执行降级恢复 |
+| NPU 或宿主机不健康 | npu-smi 健康异常、设备丢失、驱动或 HCCL 报错；SSH 失败、Docker（容器部署）或 Ascend 运行时不可用或关键目录不可读 | 隔离故障设备或宿主机，不执行自动芯片 reset | 使用已预检的备用节点迁移；无备用节点时按本文件第 5.3 节自主执行降级恢复 |
 | 命令、脚本、配置、镜像或模型错误 | 命令参数互斥、脚本缺陷、挂载或端口配置错误、镜像 digest 不一致或模型加载失败 | 能按第 5.1.2 节就地修正时，先修正再恢复 | 正确修正方案无法核实或需要变更用户确认的部署方案时，停止自动重试并报告 |
 | 资源耗尽 | OOM 证据、显存/内存分配失败或句柄耗尽的日志报错；资源水位本身无信号，依据后果和日志判定 | 可清理本次残留后按原配置重试一次 | 不得自动缩小并行规模；仍不足则迁移或报告失败 |
 
@@ -204,9 +256,9 @@ Agent 不能因为恢复失败而缩卡、改单机、删除 rank 或修改原�
 
 执行恢复前，Agent 必须通过实机检查同时确认以下条件。
 
-- SSH 和 Docker 可用；
+- SSH 可用；`deployment_mode=container` 时必须确认 Docker 可用，`deployment_mode=bare_metal` 时必须确认清单中的宿主机探测和恢复命令可执行；
 - NPU 设备健康且身份未改变；
-- 镜像、模型、挂载、端口和网络仍可用；
+- 容器部署的镜像、挂载以及所有部署形态的模型、端口和网络仍可用；
 - 故障不属于持续的节点、网络或 NPU 故障；
 - 不改变 TP、DP、PP、EP、rank 和服务拓扑。
 
@@ -229,11 +281,11 @@ Agent 不能因为恢复失败而缩卡、改单机、删除 rank 或修改原�
 
 - NPU 健康持续异常；
 - 宿主机或关键网络持续不可达；
-- Docker 或 Ascend 运行时损坏；
+- Docker（容器部署）或 Ascend 运行时损坏；
 - 同一恢复范围多次失败；
 - 原节点无法提供原拓扑所需设备。
 
-备用节点必须在部署前或接入已有部署时通过 SSH、Docker、镜像 digest、Ascend 挂载、NPU 型号和数量、网络、模型路径、端口、日志目录和设备占用检查。
+备用节点必须在部署前或接入已有部署时通过 SSH、部署形态对应的执行链路、容器部署的镜像 digest、Ascend 挂载、NPU 型号和数量、网络、模型路径、端口、日志目录和设备占用检查。
 
 迁移后重新确认通信 IP、网卡、设备列表、rank 地址、Proxy 后端、KV 端口和 Mooncake 地址。模型、镜像、并行规模和服务角色保持不变。
 
@@ -285,7 +337,7 @@ Agent 不能因为恢复失败而缩卡、改单机、删除 rank 或修改原�
 3. 校验 deployment_key、清单路径、PID、PGID、启动时间和命令摘要；
 4. 精确停止监控进程；
 5. 按逆依赖顺序通过 SSH 停止服务；
-6. 验证所有服务和容器已停止。
+6. 验证所有服务已停止，并验证容器部署的容器已停止。
 
 不使用宽范围 pkill、kill -9 或端口占用者推断进程归属。
 
