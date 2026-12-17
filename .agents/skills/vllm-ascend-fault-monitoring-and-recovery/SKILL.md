@@ -26,11 +26,24 @@ description: 为已验收的部署的模型服务初始化故障监控，持续�
 7. 选择最小安全恢复范围，执行恢复并完成 readiness、通信、模型身份和真实 completion 验收；
 8. 更新 incident 状态；服务停止时先停监控，再按逆依赖顺序停止服务。
 
+需要查看多机部署的健康状态时，可在控制宿主机启动只读面板。面板默认扫描
+`/data/boom/deployment`，也可以用 `--root` 指定部署根目录，或用 `--manifest`
+指定单个清单：
+
+~~~bash
+python3 dashboard/dashboard_server.py --root /data/boom/deployment --bind 127.0.0.1 --port 8787
+~~~
+
+面板只读取 `monitor-manifest.json`、`monitor-state.json` 和 `events/incident-*.json`，
+不执行探测、不执行恢复，也不采集真实业务吞吐、请求量或网关指标。
+
 详细字段契约、探测规则、事件状态、恢复策略和会话恢复流程见 [故障监控与恢复](references/fault-monitoring-and-recovery.md)。
 
 ## 目录职责
 
 - `scripts/vllm_fault_monitor.py`：常驻探测进程，只探测和上报，不执行服务恢复；
+- `dashboard/dashboard_server.py`：只读面板后端，读取部署状态和事件并提供网页/API；
+- `dashboard/web/`：面板静态页面，展示部署、服务、探针和故障事件；
 - `references/fault-monitoring-and-recovery.md`：监控清单、systemd、事件处理和恢复规则；
 - `tests/test_fault_monitor.py`：探测、事件状态、证据追加和依赖抑制测试；
 - `.pi/extensions/vllm-fault-events.ts`：Pi 会话侧的事件接收和 Agent 唤醒扩展，不属于本 skill 的脚本目录。

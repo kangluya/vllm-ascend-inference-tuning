@@ -876,6 +876,10 @@ class Monitor:
                 for name, detail in observation.get("probe_results", {}).items()
                 if detail.get("outcome") == "unknown"
             ),
+            # Keep the latest structured probe facts in monitor-state.json so
+            # read-only observers can render the current service state without
+            # reading command output or reconstructing a probe round.
+            "observation": observation,
         }
 
     def _record_incident(
@@ -958,10 +962,12 @@ class Monitor:
                     "duration_ms": None,
                     "service_count": len(services),
                     "problem_services": [],
+                    "service_results": [],
                 },
             )
 
         problem_services: list[dict[str, Any]] = []
+        service_results: list[dict[str, Any]] = []
         completed_services = 0
         round_status = "completed"
         try:
@@ -975,8 +981,15 @@ class Monitor:
                     include_business_probe=include_business_probe,
                 )
                 completed_services += 1
+                service_results.append(result)
                 if result["signals"] or result["inconclusive_probes"]:
-                    problem_services.append(result)
+                    problem_services.append(
+                        {
+                            "service_id": result["service_id"],
+                            "signals": result["signals"],
+                            "inconclusive_probes": result["inconclusive_probes"],
+                        }
+                    )
         except Exception:
             round_status = "failed"
             raise
@@ -996,6 +1009,7 @@ class Monitor:
                         "service_count": len(services),
                         "completed_services": completed_services,
                         "problem_services": problem_services,
+                        "service_results": service_results,
                     },
                 }
                 if completed_at is not None:

@@ -18,6 +18,7 @@
 - [`vllm-ascend-fault-monitoring-and-recovery`](.agents/skills/vllm-ascend-fault-monitoring-and-recovery/)
   - 为已验收或已有的 vLLM-Ascend 服务初始化持续故障监控
   - 收集容器、进程、NPU、readiness、日志和业务证据，并由 Agent 负责恢复和验收
+  - 提供只读健康监测面板，展示部署状态、探针结果、unknown 和故障事件
 - [`vllm-ascend-benchmark`](.agents/skills/vllm-ascend-benchmark/)
   - 在 Provider 冻结的服务和 workload 合同上执行官方 `vllm bench serve`
   - 支持 Path A 的本次部署服务和 Path B 的 Provider 预部署服务

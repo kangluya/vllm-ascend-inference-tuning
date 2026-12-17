@@ -31,6 +31,24 @@
 4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
 5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。
 
+### 1.5 只读故障监测面板
+
+面板是可选的观察入口，不改变监控进程和 Agent 的职责边界。它读取每个部署目录中的
+`monitor-manifest.json`、`monitor-state.json` 和 `events/incident-*.json`，展示部署状态、
+服务状态、最近一轮探针结果、unknown 原因、活动事件和恢复记录。面板不执行 SSH、探测、
+重启或其他恢复动作，也不采集真实业务吞吐、请求量、token 计量或网关指标。
+
+启动面板时，默认扫描 `/data/boom/deployment`；用户可以指定部署根目录或单个清单：
+
+~~~bash
+python3 dashboard/dashboard_server.py --root /data/boom/deployment --bind 127.0.0.1 --port 8787
+python3 dashboard/dashboard_server.py --manifest /path/to/monitor-manifest.json --port 8787
+~~~
+
+面板后端为无第三方依赖的 Python 标准库 HTTP 服务。`--root` 会递归查找
+`monitor-manifest.json`；`--manifest` 适合只观察单个部署。面板使用只读 API，不能替代
+Pi Extension 的故障事件通知和 Agent 的复核恢复流程。
+
 ### 1.4 Pi Extension 的单会话监听限制
 
 当前 `.pi/extensions/vllm-fault-events.ts` 在每个 Pi 会话中尝试监听固定的 `0.0.0.0:8765`。第一个成功监听的 Pi 会话拥有该端口；后续 Pi 会话由于端口已占用会进入非监听模式，不能接收故障事件。扩展的 `routes` 路由表和 `currentContext` 也只存在于当前 Pi 进程内存中，不能跨会话共享。
@@ -179,6 +197,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；
 - `probe_interval_seconds` 控制基础全量巡检周期；
 - `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行部署形态对应的状态检查、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
+- `monitor-state.json` 的 `probe_round.service_results` 保存最近一轮各服务的结构化探针结果，包括 observation、probe_results、outcome、kind、returncode 和 elapsed_ms，不保存命令输出；旧状态文件没有该字段时，面板会显示“等待下一轮巡检”并继续兼容读取 `problem_services`；
 - services：本次部署中需要持续观察的服务；
 - service_id：服务稳定标识；
 - role：服务角色，例如 master、worker、prefill、decode、proxy 或 mooncake；
