@@ -27,9 +27,11 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 LOGGER = logging.getLogger("vllm_fault_monitor")
-# Resolved states release the recovery group for a new incident; failed and
-# waiting_for_user incidents keep an unresolved fault and stay append targets.
-RESOLVED_STATES = {"recovered", "recovered_degraded"}
+# Resolved states release the recovery group for a new incident. The monitor
+# can observe recovery, but only the Agent can complete the full validation.
+RESOLVED_STATES = {"recovered", "recovered_degraded", "recovered_observed"}
+AUTO_RECOVERY_ELIGIBLE_STATES = {"detected", "failed", "waiting_for_user"}
+AUTO_RECOVERY_HEALTH_CONFIRMATIONS = 3
 MAX_EVIDENCE = 2000
 MAX_INCIDENT_EVIDENCE = 100
 SOFT_SIGNAL_CONFIRMATIONS = 3
@@ -676,6 +678,8 @@ class Monitor:
         self.soft_failure_counts: dict[tuple[str, str], int] = {}
         self.soft_failure_first_seen: dict[tuple[str, str], str] = {}
         self.unknown_probe_streaks: dict[str, dict[str, tuple[int, str]]] = {}
+        self.auto_recovery_health_streaks: dict[str, tuple[int, str]] = {}
+        self.business_recovery_confirmed_services: dict[str, set[str]] = {}
         self.reporter = threading.Thread(
             target=self._report_loop,
             name="pi-http-reporter",
@@ -824,6 +828,233 @@ class Monitor:
             if streak[0] >= UNKNOWN_PROBE_CONFIRMATIONS
         }
 
+    def _base_probes_healthy(
+        self,
+        service: Mapping[str, Any],
+        result: Mapping[str, Any] | None,
+    ) -> bool:
+        """Return whether non-business probes prove the service is healthy."""
+        if not isinstance(result, Mapping):
+            return False
+        observation = result.get("observation")
+        if not isinstance(observation, Mapping):
+            return False
+        if observation.get("ssh_reachable") is not True:
+            return False
+
+        deployment_mode = _deployment_mode(service)
+        probe_results = observation.get("probe_results")
+        if not isinstance(probe_results, Mapping):
+            return False
+        if deployment_mode == CONTAINER_DEPLOYMENT_MODE:
+            if observation.get("container_status") != "running":
+                return False
+            inspect = probe_results.get("docker_inspect")
+            if not isinstance(inspect, Mapping) or inspect.get("outcome") != "ok":
+                return False
+            if observation.get("oom_killed") is True:
+                return False
+
+        required_probes = (
+            ("process", "process_check_command", "process_present", True),
+            ("readiness", "readiness_command", "readiness_ok", True),
+            ("npu", "npu_command", "npu_healthy", True),
+            ("log_check", "log_check_command", "log_error", False),
+        )
+        for name, command_key, observation_key, expected in required_probes:
+            if _command(service.get(command_key)) is None:
+                continue
+            if observation.get(observation_key) is not expected:
+                return False
+            detail = probe_results.get(name)
+            if not isinstance(detail, Mapping) or detail.get("outcome") != "ok":
+                return False
+
+        # A business timeout or other business-probe uncertainty does not
+        # block automatic recovery because high load can delay a request. A
+        # confirmed business failure remains a blocker for recovery.
+        for signal in result.get("signals", []):
+            if signal == "business_failed":
+                return False
+            if signal != PROBE_EXECUTION_ERROR:
+                return False
+            non_business_unknown = any(
+                name != "business_probe"
+                and isinstance(detail, Mapping)
+                and (
+                    detail.get("outcome") == "unknown"
+                    or detail.get("kind") in PROBE_EXECUTION_ERROR_KINDS
+                )
+                for name, detail in probe_results.items()
+            )
+            if non_business_unknown:
+                return False
+        if any(name != "business_probe" for name in result.get("inconclusive_probes", [])):
+            return False
+        return True
+
+    def _business_failures_cleared(
+        self,
+        recovery_group: str,
+        services: Sequence[Mapping[str, Any]],
+        results: Sequence[Mapping[str, Any]],
+    ) -> bool:
+        """Require one successful business probe after business_failed."""
+        result_by_service = {
+            str(result.get("service_id")): result
+            for result in results
+            if isinstance(result, Mapping)
+        }
+        has_business_failure = False
+        for path in self.events_dir.glob("incident-*.json"):
+            incident = read_json(path, {})
+            if not isinstance(incident, dict):
+                continue
+            if incident.get("recovery_group") != recovery_group:
+                continue
+            if incident.get("status") not in AUTO_RECOVERY_ELIGIBLE_STATES:
+                continue
+            if "business_failed" in incident.get("signals", []):
+                has_business_failure = True
+                break
+        if not has_business_failure:
+            self.business_recovery_confirmed_services.pop(recovery_group, None)
+            return True
+
+        required_services: set[str] = set()
+        for service in services:
+            if _recovery_group(service) != recovery_group:
+                continue
+            if _command(service.get("business_probe_command")) is None:
+                continue
+            service_id = str(
+                service.get("service_id") or service.get("container") or "unknown"
+            )
+            required_services.add(service_id)
+
+        if not required_services:
+            self.business_recovery_confirmed_services.pop(recovery_group, None)
+            return False
+
+        confirmed_services = self.business_recovery_confirmed_services.setdefault(
+            recovery_group, set()
+        )
+        confirmed_services.intersection_update(required_services)
+        for service_id in required_services:
+            result = result_by_service.get(service_id)
+            observation = result.get("observation") if isinstance(result, Mapping) else None
+            probe_results = (
+                observation.get("probe_results")
+                if isinstance(observation, Mapping)
+                else None
+            )
+            detail = probe_results.get("business_probe") if isinstance(probe_results, Mapping) else None
+            if isinstance(detail, Mapping) and detail.get("outcome") == "ok":
+                confirmed_services.add(service_id)
+        return required_services.issubset(confirmed_services)
+
+    def _mark_group_recovered_observed(
+        self,
+        recovery_group: str,
+        *,
+        healthy_rounds: int,
+        first_healthy_at: str,
+        sequence: int,
+        healthy_services: Sequence[str],
+    ) -> None:
+        if not self.events_dir.exists():
+            return
+        observed_at = utc_now()
+        for path in self.events_dir.glob("incident-*.json"):
+            incident = read_json(path, {})
+            if not isinstance(incident, dict):
+                continue
+            if incident.get("recovery_group") != recovery_group:
+                continue
+            if incident.get("status") not in AUTO_RECOVERY_ELIGIBLE_STATES:
+                continue
+            incident["status"] = "recovered_observed"
+            incident["auto_recovery"] = {
+                "actor": "monitor",
+                "reason": "base_probes_healthy",
+                "healthy_rounds": healthy_rounds,
+                "required_healthy_rounds": AUTO_RECOVERY_HEALTH_CONFIRMATIONS,
+                "first_healthy_at": first_healthy_at,
+                "observed_at": observed_at,
+                "probe_sequence": sequence,
+                "healthy_services": list(healthy_services),
+            }
+            evidence = incident.setdefault("evidence", [])
+            if isinstance(evidence, list):
+                evidence.append(
+                    {
+                        "kind": "monitor_auto_recovery",
+                        "service": incident.get("service"),
+                        "items": [
+                            "base probes healthy for "
+                            f"{healthy_rounds} consecutive completed rounds"
+                        ],
+                        "first_seen_at": first_healthy_at,
+                        "last_seen_at": observed_at,
+                        "repeat_count": 1,
+                    }
+                )
+                if len(evidence) > MAX_INCIDENT_EVIDENCE:
+                    del evidence[:-MAX_INCIDENT_EVIDENCE]
+            incident["updated_at"] = observed_at
+            atomic_write_json(path, incident)
+            LOGGER.info(
+                "incident automatically marked recovered_observed: %s",
+                incident.get("incident_id", path.stem),
+            )
+
+    def _observe_auto_recovery(
+        self,
+        services: Sequence[Mapping[str, Any]],
+        results: Sequence[Mapping[str, Any]],
+        sequence: int,
+    ) -> None:
+        result_by_service = {
+            str(result.get("service_id")): result
+            for result in results
+            if isinstance(result, Mapping)
+        }
+        grouped: dict[str, list[tuple[str, bool]]] = {}
+        for service in services:
+            service_id = str(
+                service.get("service_id") or service.get("container") or "unknown"
+            )
+            group = _recovery_group(service)
+            grouped.setdefault(group, []).append(
+                (service_id, self._base_probes_healthy(service, result_by_service.get(service_id)))
+            )
+
+        for recovery_group, service_health in grouped.items():
+            if not service_health or not all(healthy for _, healthy in service_health):
+                self.auto_recovery_health_streaks.pop(recovery_group, None)
+                continue
+            if not self._business_failures_cleared(recovery_group, services, results):
+                self.auto_recovery_health_streaks.pop(recovery_group, None)
+                continue
+            previous_count, first_healthy_at = self.auto_recovery_health_streaks.get(
+                recovery_group, (0, utc_now())
+            )
+            healthy_rounds = previous_count + 1
+            if previous_count == 0:
+                first_healthy_at = utc_now()
+            self.auto_recovery_health_streaks[recovery_group] = (
+                healthy_rounds,
+                first_healthy_at,
+            )
+            if healthy_rounds >= AUTO_RECOVERY_HEALTH_CONFIRMATIONS:
+                self._mark_group_recovered_observed(
+                    recovery_group,
+                    healthy_rounds=healthy_rounds,
+                    first_healthy_at=first_healthy_at,
+                    sequence=sequence,
+                    healthy_services=[service_id for service_id, _ in service_health],
+                )
+
     def probe(
         self,
         service: Mapping[str, Any],
@@ -837,6 +1068,10 @@ class Monitor:
             include_business_probe=include_business_probe,
         )
         observed_signals = _signals(observation)
+        if "business_failed" in observed_signals:
+            self.business_recovery_confirmed_services.pop(
+                _recovery_group(service), None
+            )
         signals, confirmation_count, first_failed_at = self.confirm_signals(
             service,
             observed_signals,
@@ -876,6 +1111,7 @@ class Monitor:
                 for name, detail in observation.get("probe_results", {}).items()
                 if detail.get("outcome") == "unknown"
             ),
+            "observation": observation,
         }
 
     def _record_incident(
@@ -962,6 +1198,7 @@ class Monitor:
             )
 
         problem_services: list[dict[str, Any]] = []
+        round_results: list[dict[str, Any]] = []
         completed_services = 0
         round_status = "completed"
         try:
@@ -975,8 +1212,15 @@ class Monitor:
                     include_business_probe=include_business_probe,
                 )
                 completed_services += 1
+                round_results.append(result)
                 if result["signals"] or result["inconclusive_probes"]:
-                    problem_services.append(result)
+                    problem_services.append(
+                        {
+                            "service_id": result["service_id"],
+                            "signals": result["signals"],
+                            "inconclusive_probes": result["inconclusive_probes"],
+                        }
+                    )
         except Exception:
             round_status = "failed"
             raise
@@ -984,6 +1228,10 @@ class Monitor:
             completed_at = utc_now() if round_status == "completed" else None
             if round_status == "completed":
                 self.heartbeat_count = sequence
+                try:
+                    self._observe_auto_recovery(services, round_results, sequence)
+                except Exception:
+                    LOGGER.exception("automatic recovery observation failed")
             if track_state:
                 extra: dict[str, Any] = {
                     "heartbeat_count": self.heartbeat_count,
@@ -1017,6 +1265,9 @@ class Monitor:
                 continue
             payload = read_json(path, {})
             if not isinstance(payload, dict):
+                self.report_queue.task_done()
+                continue
+            if payload.get("status") in RESOLVED_STATES:
                 self.report_queue.task_done()
                 continue
             body = {
@@ -1055,6 +1306,10 @@ class Monitor:
                     if self.stop_event.wait(min(2**attempt, 30)):
                         break
             if not delivered:
+                latest = read_json(path, {})
+                if isinstance(latest, dict) and latest.get("status") in RESOLVED_STATES:
+                    self.report_queue.task_done()
+                    continue
                 self.report_queue.put(path)
             self.report_queue.task_done()
 
