@@ -393,6 +393,236 @@ class FaultMonitorTests(unittest.TestCase):
             self.assertEqual(completed["heartbeat_count"], 1)
             self.assertEqual(completed["probe_round"]["status"], "completed")
 
+    def test_healthy_base_probes_auto_recover_and_release_group(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = {
+                "service_id": "decode-0",
+                "host": "node-a",
+                "container": "decode-0",
+                "recovery_group": "decode-group",
+                "process_check_command": ["docker", "exec", "decode-0", "pgrep", "-af", "vllm"],
+            }
+            manifest_path = root / "monitor-manifest.json"
+            atomic_write_json(
+                manifest_path,
+                {
+                    "deployment_key": "deployment-1",
+                    "deployment_dir": str(root),
+                    "services": [service],
+                },
+            )
+            monitor = Monitor(manifest_path)
+            incident = build_incident(
+                {"deployment_key": "deployment-1"},
+                service,
+                {"container_status": "exited", "process_present": False},
+                ["process missing"],
+                signals=["process_missing"],
+            )
+            incident["status"] = "waiting_for_user"
+            event_path = root / "events" / "incident-old.json"
+            atomic_write_json(event_path, incident)
+
+            healthy_result = {
+                "service_id": "decode-0",
+                "signals": [],
+                "inconclusive_probes": [],
+                "observation": {
+                    "service_id": "decode-0",
+                    "host": "node-a",
+                    "deployment_mode": "container",
+                    "container": "decode-0",
+                    "ssh_reachable": True,
+                    "container_status": "running",
+                    "process_present": True,
+                    "readiness_ok": None,
+                    "npu_healthy": None,
+                    "log_error": None,
+                    "business_ok": None,
+                    "probe_results": {
+                        "docker_inspect": {"outcome": "ok", "kind": "ok"},
+                        "process": {"outcome": "ok", "kind": "ok"},
+                    },
+                },
+            }
+            self.assertFalse(
+                monitor._base_probes_healthy(
+                    service,
+                    {**healthy_result, "signals": ["business_failed"]},
+                )
+            )
+            self.assertTrue(
+                monitor._base_probes_healthy(
+                    service,
+                    {**healthy_result, "inconclusive_probes": ["business_probe"]},
+                )
+            )
+            with patch.object(monitor, "probe", return_value=healthy_result):
+                monitor.probe_all()
+                monitor.probe_all()
+                monitor.probe_all()
+
+            updated = read_json(event_path, {})
+            self.assertEqual(updated["status"], "recovered_observed")
+            self.assertEqual(updated["auto_recovery"]["healthy_rounds"], 3)
+            self.assertEqual(updated["evidence"][-1]["kind"], "monitor_auto_recovery")
+            self.assertIsNone(_find_open_incident(root / "events", "decode-group"))
+
+            monitor._record_incident(
+                service,
+                {"container_status": "exited", "process_present": False},
+                ["process missing"],
+                None,
+                ["process_missing"],
+                1,
+                None,
+            )
+            incident_paths = sorted((root / "events").glob("incident-*.json"))
+            self.assertEqual(len(incident_paths), 2)
+            self.assertEqual(monitor.report_queue.qsize(), 1)
+
+    def test_auto_recovery_does_not_overwrite_processing_incident(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = {
+                "service_id": "decode-0",
+                "host": "node-a",
+                "container": "decode-0",
+                "recovery_group": "decode-group",
+                "process_check_command": ["docker", "exec", "decode-0", "pgrep", "-af", "vllm"],
+            }
+            manifest_path = root / "monitor-manifest.json"
+            atomic_write_json(
+                manifest_path,
+                {
+                    "deployment_key": "deployment-1",
+                    "deployment_dir": str(root),
+                    "services": [service],
+                },
+            )
+            monitor = Monitor(manifest_path)
+            incident = build_incident(
+                {"deployment_key": "deployment-1"},
+                service,
+                {"container_status": "exited", "process_present": False},
+                ["process missing"],
+                signals=["process_missing"],
+            )
+            incident["status"] = "processing"
+            event_path = root / "events" / "incident-processing.json"
+            atomic_write_json(event_path, incident)
+            healthy_result = {
+                "service_id": "decode-0",
+                "signals": [],
+                "inconclusive_probes": [],
+                "observation": {
+                    "service_id": "decode-0",
+                    "host": "node-a",
+                    "deployment_mode": "container",
+                    "container": "decode-0",
+                    "ssh_reachable": True,
+                    "container_status": "running",
+                    "process_present": True,
+                    "readiness_ok": None,
+                    "npu_healthy": None,
+                    "log_error": None,
+                    "business_ok": None,
+                    "probe_results": {
+                        "docker_inspect": {"outcome": "ok", "kind": "ok"},
+                        "process": {"outcome": "ok", "kind": "ok"},
+                    },
+                },
+            }
+            with patch.object(monitor, "probe", return_value=healthy_result):
+                monitor.probe_all()
+                monitor.probe_all()
+                monitor.probe_all()
+
+            self.assertEqual(read_json(event_path, {})["status"], "processing")
+
+    def test_business_failure_needs_one_fresh_success_before_auto_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = {
+                "service_id": "decode-0",
+                "host": "node-a",
+                "container": "decode-0",
+                "recovery_group": "decode-group",
+                "process_check_command": ["docker", "exec", "decode-0", "pgrep", "-af", "vllm"],
+                "business_probe_command": ["curl", "-fsS", "http://localhost/health"],
+            }
+            manifest_path = root / "monitor-manifest.json"
+            atomic_write_json(
+                manifest_path,
+                {
+                    "deployment_key": "deployment-1",
+                    "deployment_dir": str(root),
+                    "services": [service],
+                },
+            )
+            monitor = Monitor(manifest_path)
+            incident = build_incident(
+                {"deployment_key": "deployment-1"},
+                service,
+                {"container_status": "running", "process_present": True, "business_ok": False},
+                ["business response error"],
+                signals=["business_failed"],
+            )
+            incident["status"] = "waiting_for_user"
+            event_path = root / "events" / "incident-business.json"
+            atomic_write_json(event_path, incident)
+
+            healthy_result = {
+                "service_id": "decode-0",
+                "signals": [],
+                "inconclusive_probes": [],
+                "observation": {
+                    "service_id": "decode-0",
+                    "host": "node-a",
+                    "deployment_mode": "container",
+                    "container": "decode-0",
+                    "ssh_reachable": True,
+                    "container_status": "running",
+                    "process_present": True,
+                    "readiness_ok": None,
+                    "npu_healthy": None,
+                    "log_error": None,
+                    "business_ok": None,
+                    "probe_results": {
+                        "docker_inspect": {"outcome": "ok", "kind": "ok"},
+                        "process": {"outcome": "ok", "kind": "ok"},
+                    },
+                },
+            }
+            with patch.object(monitor, "probe", return_value=healthy_result):
+                monitor.probe_all()
+                monitor.probe_all()
+                monitor.probe_all()
+            self.assertEqual(read_json(event_path, {})["status"], "waiting_for_user")
+
+            business_success_result = {
+                **healthy_result,
+                "observation": {
+                    **healthy_result["observation"],
+                    "business_ok": True,
+                    "probe_results": {
+                        **healthy_result["observation"]["probe_results"],
+                        "business_probe": {"outcome": "ok", "kind": "ok"},
+                    },
+                },
+            }
+            with patch.object(
+                monitor,
+                "probe",
+                side_effect=[business_success_result, healthy_result, healthy_result],
+            ):
+                monitor.probe_all()
+                self.assertEqual(read_json(event_path, {})["status"], "waiting_for_user")
+                monitor.probe_all()
+                monitor.probe_all()
+            self.assertEqual(read_json(event_path, {})["status"], "recovered_observed")
+
     def test_npu_health_parser(self) -> None:
         self.assertTrue(npu_health_ok("Health : OK\n", 0))
         self.assertTrue(npu_health_ok("npu-smi info\n", 0))
@@ -608,7 +838,7 @@ class FaultMonitorTests(unittest.TestCase):
                 )
 
     def test_resolved_states_release_recovery_group(self) -> None:
-        for status in ("recovered", "recovered_degraded"):
+        for status in ("recovered", "recovered_degraded", "recovered_observed"):
             with tempfile.TemporaryDirectory() as directory:
                 self._write_group_incident(directory, "incident-a.json", status)
                 self.assertIsNone(_find_open_incident(Path(directory), "decode-group"))

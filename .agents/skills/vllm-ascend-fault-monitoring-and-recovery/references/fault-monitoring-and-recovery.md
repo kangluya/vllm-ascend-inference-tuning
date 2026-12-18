@@ -238,6 +238,11 @@ detected
 processing
   ↓
 recovered / recovered_degraded / failed / waiting_for_user
+
+detected / failed / waiting_for_user
+  └─ 基础探针连续 3 个完整巡检轮次健康，且真实 business_failed 已由业务探针明确恢复
+       ↓
+  recovered_observed
 ~~~
 
 `signals` 列出已确认信号。Agent 结合 `observation`、可用的 `last_observation` 和 `evidence` 复核。若有 `probe_results`，可查看失败原因和 HTTP 状态码。收到 `probe_execution_error` 时，查看检查项、`kind`、确认次数、退出码和 stderr，先复核检查命令或 SSH、部署形态对应的执行链路。确认错误出在本次生成的命令时，按第 5.1.2 节修正并复跑。遇到 HTTP `4xx` 时，优先复核地址、认证、请求参数或限流，取得服务故障证据后再决定是否重启。监控事件是事实证据，不是最终故障结论。单次探测不足以支持高风险恢复时，先补充检查。业务探针超时时 Agent 必须结合并发请求量、排队、readiness、进程、NPU、日志和通信状态复核原因；证据指向暂时性高业务量且基础状态健康时，记录为高负载导致的超时，不执行重启，总结完成并在后续业务检查时重新判断。
@@ -247,7 +252,9 @@ recovered / recovered_degraded / failed / waiting_for_user
 - 将事件中由监控进程生成的标识、信号、观测和证据字段视为只读，不得删除或覆盖；
 - Agent开始处理时将 `status` 改为 `processing`，并只补充`diagnosis`（故障判断及依据：结论、指向本事件 `evidence` 条目的证据引用、排除的假设）、`recovery`（恢复执行记录：选择的恢复策略与范围、尝试次数、实际执行的动作、SSH 和部署形态对应的操作及结果、是否使用备用节点）和 `validation`（验收记录：readiness、通信、模型身份和真实 completion 的逐项验收结果）；
 - 每次写回前重新读取最新事件，合并并保留监控进程已经追加的字段和证据；
-- 完成验收后将 `status` 改为 `recovered`、`recovered_degraded`、`failed` 或 `waiting_for_user`。仍需用户处理的事项写入 `diagnosis`；`failed` 和 `waiting_for_user` 表示故障尚未解决，同组同类事件继续追加证据；状态为 `recovered` 或 `recovered_degraded` 后，该类故障再次出现时会新建事件。
+- 完成验收后将 `status` 改为 `recovered`、`recovered_degraded`、`failed` 或 `waiting_for_user`。仍需用户处理的事项写入 `diagnosis`；`failed` 和 `waiting_for_user` 表示故障尚未解决，同组同类事件继续追加证据。监控进程在基础探针连续 3 个完整巡检轮次健康，且相关业务探针至少成功确认一次、真实 `business_failed` 已解除阻塞时，可以将 `detected`、`failed` 或 `waiting_for_user` 自动改为 `recovered_observed`；该状态只表示监控观察到恢复，不替代 Agent 的完整验收。状态为 `recovered`、`recovered_degraded` 或 `recovered_observed` 后，该类故障再次出现时会新建事件。
+
+`recovered_observed` 是监控进程观察到服务已经恢复后的自动状态，不代表 Agent 已完成 readiness、通信、模型身份和真实 completion 的完整验收。基础探针连续 3 个完整巡检轮次健康，且历史事件中的真实 `business_failed` 已由相关业务探针至少成功确认一次后，，监控进程才可以将 `detected`、`failed` 或 `waiting_for_user` 自动改为 `recovered_observed`，从而释放对应 `recovery_group` 的故障合并状态；后续再次出现故障时会创建新的 incident 并重新通知 Agent。业务探针超时或其他 unknown 结果会保留为证据，但不阻塞这条自动恢复路径。监控进程不会覆盖 Agent 正在处理的 `processing` 事件；Agent 如果需要等待用户裁决，应将事件写为 `waiting_for_user`。`recovered` 仍只保留给 Agent 完成完整验收后的最终状态。
 
 ## 5. 故障类型和默认策略
 
