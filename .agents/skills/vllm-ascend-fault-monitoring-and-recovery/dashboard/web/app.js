@@ -13,6 +13,7 @@ const STATUS_LABELS = {
   unknown: "未知",
   attention: "需关注",
   no_data: "无数据",
+  recovered_observed: "已观察恢复",
 };
 
 const OUTCOME_LABELS = {
@@ -53,7 +54,8 @@ function formatAge(seconds) {
 
 function statusBadge(status) {
   const label = STATUS_LABELS[status] || status || "未知";
-  return `<span class="status-line"><span class="status-dot ${escapeHtml(status)}"></span><span class="status-text ${escapeHtml(status)}">${escapeHtml(label)}</span></span>`;
+  const visualStatus = status === "recovered_observed" ? "healthy" : status;
+  return `<span class="status-line"><span class="status-dot ${escapeHtml(visualStatus)}"></span><span class="status-text ${escapeHtml(visualStatus)}">${escapeHtml(label)}</span></span>`;
 }
 
 function tag(value, tone = "") {
@@ -127,7 +129,7 @@ function renderDeployments() {
 
 function renderIncidents() {
   const incidents = (state.data?.incidents || []).filter((incident) => {
-    if (incident.status === "recovered" || incident.status === "recovered_degraded") return false;
+    if (["recovered", "recovered_degraded", "recovered_observed"].includes(incident.status)) return false;
     if (!state.data?.deployments?.some((deployment) => deploymentMatches(deployment))) return true;
     const matchingDeployment = state.data.deployments.find((deployment) => deployment.deployment_key === incident.deployment_key);
     return matchingDeployment ? deploymentMatches(matchingDeployment) : true;

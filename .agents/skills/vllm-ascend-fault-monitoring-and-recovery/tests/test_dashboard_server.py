@@ -104,6 +104,17 @@ class DashboardRepositoryTests(unittest.TestCase):
                     "detected_at": "2026-12-17T00:00:00+00:00",
                 },
             )
+            self._write_json(
+                deployment / "events" / "incident-recovered-observed.json",
+                {
+                    "incident_id": "incident-recovered-observed",
+                    "deployment_key": "deployment-1",
+                    "service": "decode-0",
+                    "signals": ["process_missing"],
+                    "status": "recovered_observed",
+                    "updated_at": "2026-12-17T00:01:00+00:00",
+                },
+            )
 
             data = DashboardRepository(root=root).dashboard()
 
@@ -112,6 +123,13 @@ class DashboardRepositoryTests(unittest.TestCase):
             self.assertFalse(data["business_traffic_metrics"])
             self.assertFalse(data["gateway_metrics"])
             deployment_data = data["deployments"][0]
+            self.assertEqual(len(deployment_data["active_incidents"]), 1)
+            recovered = next(
+                item
+                for item in deployment_data["incidents"]
+                if item["status"] == "recovered_observed"
+            )
+            self.assertEqual(recovered["panel_status"], "recovered_observed")
             services = {
                 service["service_id"]: service
                 for service in deployment_data["services"]

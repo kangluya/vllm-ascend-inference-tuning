@@ -20,7 +20,7 @@ from typing import Any, Mapping
 from urllib.parse import unquote, urlparse
 
 LOGGER = logging.getLogger("fault_monitor_dashboard")
-RESOLVED_STATES = {"recovered", "recovered_degraded"}
+RESOLVED_STATES = {"recovered", "recovered_degraded", "recovered_observed"}
 UNKNOWN_SIGNALS = {"probe_execution_error"}
 STATIC_ROOT = Path(__file__).with_name("web")
 
@@ -79,6 +79,8 @@ def _status_label(status: str) -> str:
 
 
 def _incident_status(item: Mapping[str, Any]) -> str:
+    if _text(item.get("status")) == "recovered_observed":
+        return "recovered_observed"
     signals = {str(signal) for signal in _as_list(item.get("signals"))}
     if signals and signals.issubset(UNKNOWN_SIGNALS):
         return "unknown"
