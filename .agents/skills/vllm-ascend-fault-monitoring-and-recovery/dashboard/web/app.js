@@ -2,6 +2,8 @@ const state = {
   data: null,
   selectedDeployment: null,
   selectedService: null,
+  selectedIncident: null,
+  incidentDetails: {},
   search: "",
   status: "all",
   loading: false,
@@ -14,6 +16,32 @@ const STATUS_LABELS = {
   attention: "需关注",
   no_data: "无数据",
   recovered_observed: "已观察恢复",
+  recovered: "已恢复",
+  recovered_degraded: "降级恢复",
+  processing: "诊断中",
+  waiting_for_user: "等待用户",
+  recovering: "恢复中",
+  validating: "验收中",
+  failed: "处理失败",
+  idle: "未处理",
+  pending: "待执行",
+  running: "进行中",
+  completed: "已完成",
+};
+
+const STATUS_TONES = {
+  recovered_observed: "healthy",
+  recovered: "healthy",
+  recovered_degraded: "unknown",
+  completed: "healthy",
+  processing: "attention",
+  waiting_for_user: "unknown",
+  recovering: "attention",
+  validating: "attention",
+  running: "attention",
+  pending: "no_data",
+  idle: "no_data",
+  failed: "fault",
 };
 
 const OUTCOME_LABELS = {
@@ -54,7 +82,7 @@ function formatAge(seconds) {
 
 function statusBadge(status) {
   const label = STATUS_LABELS[status] || status || "未知";
-  const visualStatus = status === "recovered_observed" ? "healthy" : status;
+  const visualStatus = STATUS_TONES[status] || status;
   return `<span class="status-line"><span class="status-dot ${escapeHtml(visualStatus)}"></span><span class="status-text ${escapeHtml(visualStatus)}">${escapeHtml(label)}</span></span>`;
 }
 
@@ -122,6 +150,7 @@ function renderDeployments() {
     row.addEventListener("click", () => {
       state.selectedDeployment = row.dataset.deploymentKey;
       state.selectedService = null;
+      state.selectedIncident = null;
       render();
     });
   });
@@ -140,7 +169,7 @@ function renderIncidents() {
   list.innerHTML = incidents.map((incident) => {
     const panelStatus = incident.panel_status || "fault";
     const signals = Array.isArray(incident.signals) ? incident.signals : [];
-    return `<button class="incident-item" type="button" data-incident-key="${escapeHtml(incident.deployment_key)}">
+    return `<button class="incident-item" type="button" data-incident-key="${escapeHtml(incident.deployment_key)}" data-incident-id="${escapeHtml(incident.incident_id || "")}">
       <div class="incident-meta"><span>${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</span>${statusBadge(panelStatus)}</div>
       <div class="incident-name">${escapeHtml(incident.service || incident.recovery_group || "未命名服务")}</div>
       <div class="incident-subtitle">${escapeHtml(incident.deployment_key)} · ${escapeHtml(incident.status || "detected")}</div>
@@ -151,7 +180,9 @@ function renderIncidents() {
     item.addEventListener("click", () => {
       state.selectedDeployment = item.dataset.incidentKey;
       state.selectedService = null;
+      state.selectedIncident = item.dataset.incidentId || null;
       render();
+      void loadIncidentDetail(state.selectedDeployment, state.selectedIncident);
       document.querySelector("#detail-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
     });
   });
@@ -217,10 +248,89 @@ function incidentSummary(incident) {
   return incident.status === "detected" ? "等待 Agent 复核" : "暂无恢复摘要";
 }
 
+function incidentFor(deployment) {
+  const incidents = deployment.incidents || [];
+  const current = incidents.find((incident) => incident.incident_id === state.selectedIncident)
+    || incidents.find((incident) => !["recovered", "recovered_degraded", "recovered_observed"].includes(incident.status))
+    || incidents[0];
+  if (!current) return null;
+  state.selectedIncident = current.incident_id || null;
+  return state.incidentDetails[`${deployment.deployment_key}:${current.incident_id}`] || current;
+}
+
+function listItems(values, emptyText) {
+  const items = Array.isArray(values) ? values.filter(Boolean) : [];
+  if (!items.length) return `<div class="table-note">${escapeHtml(emptyText)}</div>`;
+  return `<ul class="detail-list">${items.map((item) => `<li>${escapeHtml(typeof item === "string" ? item : JSON.stringify(item))}</li>`).join("")}</ul>`;
+}
+
+function renderDiagnosis(incident) {
+  const diagnosis = incident?.diagnosis;
+  if (!diagnosis || typeof diagnosis !== "object") {
+    return `<section class="incident-section"><div class="subsection-title">Agent 诊断</div><div class="empty-inline">Agent 尚未提交结构化诊断。</div></section>`;
+  }
+  const confidence = diagnosis.confidence ? tag(`置信度：${diagnosis.confidence}`, "amber") : "";
+  return `<section class="incident-section">
+    <div class="subsection-title">Agent 诊断</div>
+    <div class="diagnosis-header"><strong>${escapeHtml(diagnosis.summary || diagnosis.conclusion || "诊断已完成")}</strong>${confidence}</div>
+    <dl class="incident-facts">
+      <div><dt>根因分类</dt><dd>${escapeHtml(diagnosis.root_cause_category || "未分类")}</dd></div>
+      <div><dt>原因说明</dt><dd>${escapeHtml(diagnosis.root_cause || diagnosis.reason || "暂无说明")}</dd></div>
+    </dl>
+    <div class="minor-heading">诊断证据</div>${listItems(diagnosis.evidence, "暂无诊断证据")}
+    ${diagnosis.uncertainties ? `<div class="minor-heading">待确认项</div>${listItems(diagnosis.uncertainties, "无待确认项")}` : ""}
+  </section>`;
+}
+
+function renderRecoveryPlan(incident) {
+  const plan = incident?.recovery_plan || incident?.recovery;
+  if (!plan || typeof plan !== "object") {
+    return `<section class="incident-section"><div class="subsection-title">恢复方案</div><div class="empty-inline">Agent 尚未提交恢复方案。</div></section>`;
+  }
+  const steps = Array.isArray(plan.steps) ? plan.steps : [];
+  return `<section class="incident-section">
+    <div class="subsection-title">恢复方案</div>
+    <div class="plan-summary"><strong>${escapeHtml(plan.strategy || plan.action || "待确定策略")}</strong>${plan.requires_user_approval ? tag("需要用户确认", "amber") : tag("无需额外确认", "green")}</div>
+    <div class="plan-steps">${steps.length ? steps.map((step, index) => `<div class="plan-step ${escapeHtml(step.status || "pending")}">
+      <div class="step-index">${index + 1}</div>
+      <div class="step-body">
+        <div class="step-title"><strong>${escapeHtml(step.title || step.action || `步骤 ${index + 1}`)}</strong>${statusBadge(step.status || "pending")}</div>
+        ${step.reason ? `<p>${escapeHtml(step.reason)}</p>` : ""}
+        ${step.observations ? `<div class="minor-heading">观察内容</div>${listItems(step.observations, "暂无")}` : ""}
+        ${step.success_criteria ? `<div class="minor-heading">成功标准</div>${listItems(step.success_criteria, "暂无")}` : ""}
+        ${step.next_on_failure ? `<div class="step-next">失败后：${escapeHtml(step.next_on_failure)}</div>` : ""}
+      </div>
+    </div>`).join("") : `<div class="empty-inline">方案尚未拆分为执行步骤。</div>`}</div>
+  </section>`;
+}
+
+function renderIncidentTimeline(incident) {
+  const timeline = Array.isArray(incident?.timeline) ? incident.timeline : [];
+  return `<section class="incident-section timeline-section">
+    <div class="subsection-title">处理时间线</div>
+    ${timeline.length ? `<div class="agent-timeline">${timeline.map((event) => `<div class="timeline-entry">
+      <div class="timeline-marker"></div>
+      <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(event.event_type || event.status || "事件更新")}</strong><p>${escapeHtml(event.summary || "无摘要")}</p></div>
+    </div>`).join("")}</div>` : `<div class="empty-inline">点击事件后加载 Collector 时间线；本地文件模式只显示当前事件内容。</div>`}
+  </section>`;
+}
+
+function renderIncidentDetail(deployment) {
+  const incident = incidentFor(deployment);
+  if (!incident) return `<div class="incident-detail"><div class="empty-state">当前部署没有故障事件</div></div>`;
+  return `<div class="incident-detail">
+    <div class="incident-detail-head">
+      <div><p class="eyebrow">INCIDENT DETAIL</p><h3>${escapeHtml(incident.incident_id || "incident")}</h3><div class="incident-subtitle">${escapeHtml(incident.service || incident.recovery_group || "未命名服务")} · ${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</div></div>
+      <div class="incident-status-stack"><span>监控：${escapeHtml(STATUS_LABELS[incident.monitor_status] || incident.monitor_status || incident.panel_status || "未知")}</span><span>Agent：${escapeHtml(STATUS_LABELS[incident.agent_status] || incident.agent_status || incident.status || "未处理")}</span></div>
+    </div>
+    <div class="incident-detail-grid">${renderDiagnosis(incident)}${renderRecoveryPlan(incident)}${renderIncidentTimeline(incident)}</div>
+  </div>`;
+}
+
 function renderEventBlock(deployment) {
   const incidents = (deployment.incidents || []).slice(0, 12);
   if (!incidents.length) return `<div class="event-block"><div class="empty-state">暂无事件记录</div></div>`;
-  return `<div class="event-block">${incidents.map((incident) => `<button class="event-row" type="button">
+  return `<div class="event-block">${incidents.map((incident) => `<button class="event-row ${incident.incident_id === state.selectedIncident ? "selected" : ""}" type="button" data-event-id="${escapeHtml(incident.incident_id || "")}">
     <div class="incident-meta"><span>${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</span>${statusBadge(incident.panel_status || "fault")}</div>
     <div class="incident-name">${escapeHtml(incident.incident_id || "incident")}</div>
     <div class="incident-subtitle">${escapeHtml(incident.status || "detected")} · ${escapeHtml((incident.signals || []).join(", ") || "无信号")}</div>
@@ -246,6 +356,7 @@ function renderDetail() {
       <div><div class="subsection-title">服务状态</div>${renderServiceTable(deployment)}</div>
       <div><div class="subsection-title">当前服务探针</div>${renderProbeBlock(selectedService)}<div class="subsection-title" style="margin-top: 18px">事件时间线</div>${renderEventBlock(deployment)}</div>
     </div>
+    ${renderIncidentDetail(deployment)}
   </div>`;
   panel.querySelectorAll("[data-service-id]").forEach((row) => {
     row.addEventListener("click", () => {
@@ -253,6 +364,26 @@ function renderDetail() {
       renderDetail();
     });
   });
+  panel.querySelectorAll("[data-event-id]").forEach((row) => {
+    row.addEventListener("click", () => {
+      state.selectedIncident = row.dataset.eventId || null;
+      renderDetail();
+      void loadIncidentDetail(deployment.deployment_key, state.selectedIncident);
+    });
+  });
+}
+
+async function loadIncidentDetail(deploymentKey, incidentId) {
+  if (!deploymentKey || !incidentId) return;
+  const cacheKey = `${deploymentKey}:${incidentId}`;
+  try {
+    const response = await fetch(`/api/v1/incidents/${encodeURIComponent(deploymentKey)}/${encodeURIComponent(incidentId)}`, { cache: "no-store" });
+    if (!response.ok) return;
+    state.incidentDetails[cacheKey] = await response.json();
+    renderDetail();
+  } catch {
+    // Local-file mode intentionally has no central incident timeline endpoint.
+  }
 }
 
 function render() {
@@ -274,8 +405,12 @@ async function loadDashboard() {
     if (!available.some((deployment) => deployment.deployment_key === state.selectedDeployment)) {
       state.selectedDeployment = available[0]?.deployment_key || null;
       state.selectedService = null;
+      state.selectedIncident = null;
     }
     render();
+    if (state.selectedDeployment && state.selectedIncident) {
+      void loadIncidentDetail(state.selectedDeployment, state.selectedIncident);
+    }
     document.querySelector("#refresh-status").textContent = `更新于 ${formatTime(state.data.generated_at)}`;
   } catch (error) {
     document.querySelector("#refresh-status").textContent = `读取失败：${error.message}`;

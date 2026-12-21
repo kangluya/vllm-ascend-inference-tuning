@@ -1,0 +1,383 @@
+"""SQLite persistence for the central fault-monitor dashboard collector."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Mapping
+
+IDENTIFIER = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+MONITOR_STATUSES = {
+    "detected",
+    "recovered_observed",
+}
+AGENT_STATUSES = {
+    "detected",
+    "processing",
+    "waiting_for_user",
+    "recovering",
+    "validating",
+    "failed",
+    "recovered",
+    "recovered_degraded",
+}
+
+
+class CollectorValidationError(ValueError):
+    """Raised when an ingest payload violates the collector contract."""
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _json(value: Mapping[str, Any]) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+
+def _identifier(value: Any, field: str) -> str:
+    text = str(value or "")
+    if not IDENTIFIER.fullmatch(text):
+        raise CollectorValidationError(f"invalid {field}")
+    return text
+
+
+def _mapping(value: Any, field: str) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise CollectorValidationError(f"{field} must be an object")
+    return dict(value)
+
+
+def _event_key(payload: Mapping[str, Any]) -> str:
+    explicit = payload.get("event_id")
+    if explicit:
+        return _identifier(explicit, "event_id")
+    digest = hashlib.sha256(_json(payload).encode("utf-8")).hexdigest()
+    return "event-" + digest
+
+
+def _newer_or_equal(incoming: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
+    incoming_time = str(
+        incoming.get("updated_at")
+        or incoming.get("occurred_at")
+        or incoming.get("detected_at")
+        or ""
+    )
+    current_time = str(
+        current.get("updated_at")
+        or current.get("occurred_at")
+        or current.get("detected_at")
+        or ""
+    )
+    return not current_time or incoming_time >= current_time
+
+
+def _merge_incident(
+    current: Mapping[str, Any], incoming: Mapping[str, Any]
+) -> dict[str, Any]:
+    merged = dict(current)
+    if _newer_or_equal(incoming, current):
+        for key, value in incoming.items():
+            if value is not None:
+                merged[key] = value
+    else:
+        for key in ("diagnosis", "recovery_plan", "recovery", "validation"):
+            value = incoming.get(key)
+            if value is not None and merged.get(key) is None:
+                merged[key] = value
+    return merged
+
+
+class SQLiteCollectorStore:
+    """Persist latest deployment snapshots and append-only incident events."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path.expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
+        self._connection = sqlite3.connect(
+            str(self.path), check_same_thread=False, timeout=10
+        )
+        self._connection.row_factory = sqlite3.Row
+        with self._lock:
+            self._connection.execute("PRAGMA journal_mode=WAL")
+            self._connection.execute("PRAGMA foreign_keys=ON")
+            self._connection.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS monitor_snapshots (
+                    deployment_key TEXT PRIMARY KEY,
+                    sequence INTEGER NOT NULL,
+                    observed_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS incidents (
+                    deployment_key TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    status TEXT,
+                    updated_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    PRIMARY KEY (deployment_key, incident_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS incident_events (
+                    event_key TEXT PRIMARY KEY,
+                    deployment_key TEXT NOT NULL,
+                    incident_id TEXT NOT NULL,
+                    event_version INTEGER,
+                    source TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT,
+                    occurred_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_incident_events_incident
+                    ON incident_events (deployment_key, incident_id, occurred_at);
+                """
+            )
+            self._connection.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._connection.close()
+
+    def _current_incident(
+        self, deployment_key: str, incident_id: str
+    ) -> dict[str, Any]:
+        row = self._connection.execute(
+            """
+            SELECT payload_json FROM incidents
+            WHERE deployment_key = ? AND incident_id = ?
+            """,
+            (deployment_key, incident_id),
+        ).fetchone()
+        return json.loads(row["payload_json"]) if row is not None else {}
+
+    def _upsert_incident(
+        self, deployment_key: str, item: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        incident_id = _identifier(item.get("incident_id"), "incident_id")
+        incoming = dict(item)
+        incoming["deployment_key"] = deployment_key
+        current = self._current_incident(deployment_key, incident_id)
+        merged = _merge_incident(current, incoming)
+        updated_at = str(
+            merged.get("updated_at")
+            or merged.get("occurred_at")
+            or merged.get("detected_at")
+            or utc_now()
+        )
+        self._connection.execute(
+            """
+            INSERT INTO incidents (
+                deployment_key, incident_id, status, updated_at, payload_json
+            ) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(deployment_key, incident_id) DO UPDATE SET
+                status = excluded.status,
+                updated_at = excluded.updated_at,
+                payload_json = excluded.payload_json
+            """,
+            (
+                deployment_key,
+                incident_id,
+                merged.get("status"),
+                updated_at,
+                _json(merged),
+            ),
+        )
+        return merged
+
+    def ingest_snapshot(self, value: Any) -> dict[str, Any]:
+        payload = _mapping(value, "snapshot")
+        deployment_key = _identifier(payload.get("deployment_key"), "deployment_key")
+        sequence = payload.get("sequence")
+        if not isinstance(sequence, int) or sequence < 0:
+            raise CollectorValidationError("sequence must be a non-negative integer")
+        observed_at = str(payload.get("observed_at") or "")
+        if not observed_at:
+            raise CollectorValidationError("observed_at is required")
+        services = payload.get("services", [])
+        incidents = payload.get("incidents", [])
+        if not isinstance(services, list):
+            raise CollectorValidationError("services must be a list")
+        if not isinstance(incidents, list):
+            raise CollectorValidationError("incidents must be a list")
+
+        received_at = utc_now()
+        with self._lock:
+            row = self._connection.execute(
+                "SELECT sequence FROM monitor_snapshots WHERE deployment_key = ?",
+                (deployment_key,),
+            ).fetchone()
+            current_sequence = int(row["sequence"]) if row is not None else -1
+            accepted = sequence >= current_sequence
+            if accepted:
+                self._connection.execute(
+                    """
+                    INSERT INTO monitor_snapshots (
+                        deployment_key, sequence, observed_at, received_at, payload_json
+                    ) VALUES (?, ?, ?, ?, ?)
+                    ON CONFLICT(deployment_key) DO UPDATE SET
+                        sequence = excluded.sequence,
+                        observed_at = excluded.observed_at,
+                        received_at = excluded.received_at,
+                        payload_json = excluded.payload_json
+                    """,
+                    (
+                        deployment_key,
+                        sequence,
+                        observed_at,
+                        received_at,
+                        _json(payload),
+                    ),
+                )
+                for incident in incidents:
+                    if isinstance(incident, Mapping) and incident.get("incident_id"):
+                        self._upsert_incident(deployment_key, incident)
+                self._connection.commit()
+        return {
+            "accepted": accepted,
+            "status": "stored" if accepted else "stale_snapshot",
+            "deployment_key": deployment_key,
+            "sequence": sequence,
+        }
+
+    def ingest_event(self, value: Any) -> dict[str, Any]:
+        payload = _mapping(value, "event")
+        deployment_key = _identifier(payload.get("deployment_key"), "deployment_key")
+        incident_id = _identifier(payload.get("incident_id"), "incident_id")
+        source = str(payload.get("source") or "")
+        if source not in {"monitor", "pi_agent", "user"}:
+            raise CollectorValidationError("invalid source")
+        event_type = _identifier(payload.get("event_type"), "event_type")
+        status = str(payload.get("status") or "") or None
+        if status is not None:
+            allowed = MONITOR_STATUSES if source == "monitor" else AGENT_STATUSES
+            if status not in allowed:
+                raise CollectorValidationError(
+                    f"source {source} cannot publish status {status}"
+                )
+        occurred_at = str(payload.get("occurred_at") or utc_now())
+        event_version = payload.get("event_version")
+        if event_version is not None and (
+            not isinstance(event_version, int) or event_version < 0
+        ):
+            raise CollectorValidationError(
+                "event_version must be a non-negative integer"
+            )
+        key = _event_key(payload)
+        received_at = utc_now()
+
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                INSERT OR IGNORE INTO incident_events (
+                    event_key, deployment_key, incident_id, event_version,
+                    source, event_type, status, occurred_at, received_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    key,
+                    deployment_key,
+                    incident_id,
+                    event_version,
+                    source,
+                    event_type,
+                    status,
+                    occurred_at,
+                    received_at,
+                    _json(payload),
+                ),
+            )
+            duplicate = cursor.rowcount == 0
+            if not duplicate:
+                incoming = {
+                    "incident_id": incident_id,
+                    "deployment_key": deployment_key,
+                    "updated_at": occurred_at,
+                    "last_event_type": event_type,
+                    "last_event_source": source,
+                }
+                for field in (
+                    "status",
+                    "service",
+                    "node",
+                    "recovery_group",
+                    "affected_services",
+                    "signals",
+                    "summary",
+                    "diagnosis",
+                    "recovery_plan",
+                    "recovery",
+                    "validation",
+                    "evidence",
+                ):
+                    if payload.get(field) is not None:
+                        incoming[field] = payload[field]
+                if source == "monitor" and status is not None:
+                    incoming["monitor_status"] = status
+                if source in {"pi_agent", "user"} and status is not None:
+                    incoming["agent_status"] = status
+                self._upsert_incident(deployment_key, incoming)
+                self._connection.commit()
+        return {
+            "accepted": True,
+            "status": "duplicate" if duplicate else "stored",
+            "deployment_key": deployment_key,
+            "incident_id": incident_id,
+            "event_key": key,
+        }
+
+    def snapshots(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT deployment_key, sequence, observed_at, received_at, payload_json
+                FROM monitor_snapshots ORDER BY deployment_key
+                """
+            ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            payload = json.loads(row["payload_json"])
+            payload["_received_at"] = row["received_at"]
+            items.append(payload)
+        return items
+
+    def incidents(self, deployment_key: str | None = None) -> list[dict[str, Any]]:
+        query = "SELECT payload_json FROM incidents"
+        parameters: tuple[Any, ...] = ()
+        if deployment_key is not None:
+            query += " WHERE deployment_key = ?"
+            parameters = (deployment_key,)
+        query += " ORDER BY updated_at DESC"
+        with self._lock:
+            rows = self._connection.execute(query, parameters).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
+    def incident(
+        self, deployment_key: str, incident_id: str
+    ) -> dict[str, Any] | None:
+        deployment_key = _identifier(deployment_key, "deployment_key")
+        incident_id = _identifier(incident_id, "incident_id")
+        with self._lock:
+            current = self._current_incident(deployment_key, incident_id)
+            if not current:
+                return None
+            rows = self._connection.execute(
+                """
+                SELECT payload_json FROM incident_events
+                WHERE deployment_key = ? AND incident_id = ?
+                ORDER BY occurred_at, received_at
+                """,
+                (deployment_key, incident_id),
+            ).fetchall()
+        current["timeline"] = [json.loads(row["payload_json"]) for row in rows]
+        return current

@@ -1,4 +1,13 @@
-import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import {
+	createServer,
+	request as httpRequest,
+	type IncomingMessage,
+	type ServerResponse,
+} from "node:http";
+import { request as httpsRequest } from "node:https";
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 
@@ -9,6 +18,7 @@ const INCIDENT_ID = /^[A-Za-z0-9._-]{1,128}$/;
 type Route = {
 	deploymentDir: string;
 	controlHost?: string;
+	collectorEndpoint?: string;
 	sessionId: string;
 };
 
@@ -21,9 +31,118 @@ type FaultEvent = {
 };
 
 let server: ReturnType<typeof createServer> | undefined;
+let collectorRetryTimer: ReturnType<typeof setInterval> | undefined;
 let currentContext: ExtensionContext | undefined;
 const routes = new Map<string, Route>();
 const delivered = new Set<string>();
+const collectorOutbox =
+	process.env.BOOM_DASHBOARD_OUTBOX ||
+	join(process.cwd(), ".pi", "fault-dashboard-outbox");
+
+async function postJson(
+	endpoint: string,
+	payload: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+	const target = new URL("/api/v1/incidents/events", endpoint);
+	const body = JSON.stringify(payload);
+	const token = process.env.BOOM_DASHBOARD_TOKEN;
+	const requestFn = target.protocol === "https:" ? httpsRequest : httpRequest;
+	return await new Promise<Record<string, unknown>>((resolve, reject) => {
+		const request = requestFn(
+			target,
+			{
+				method: "POST",
+				headers: {
+					"Content-Type": "application/json",
+					"Content-Length": Buffer.byteLength(body),
+					...(token ? { Authorization: "Bearer " + token } : {}),
+				},
+				timeout: 5000,
+			},
+			(response) => {
+				const chunks: Buffer[] = [];
+				response.on("data", (chunk) => chunks.push(Buffer.from(chunk)));
+				response.on("end", () => {
+					const text = Buffer.concat(chunks).toString("utf8");
+					let value: Record<string, unknown> = {};
+					try {
+						value = text ? (JSON.parse(text) as Record<string, unknown>) : {};
+					} catch {
+						value = { response: text };
+					}
+					if ((response.statusCode ?? 500) >= 300) {
+						reject(
+							new Error(
+								"collector returned HTTP " + (response.statusCode ?? 500),
+							),
+						);
+						return;
+					}
+					resolve(value);
+				});
+			},
+		);
+		request.on("timeout", () => request.destroy(new Error("collector request timed out")));
+		request.on("error", reject);
+		request.end(body);
+	});
+}
+
+async function queueCollectorEvent(
+	endpoint: string,
+	payload: Record<string, unknown>,
+): Promise<{ delivered: boolean; path: string }> {
+	await mkdir(collectorOutbox, { recursive: true });
+	const eventId = String(payload.event_id || "pi-" + randomUUID());
+	const path = join(collectorOutbox, eventId + ".json");
+	const temporary = path + ".tmp";
+	await writeFile(
+		temporary,
+		JSON.stringify({ endpoint, payload }, null, 2) + "\n",
+		"utf8",
+	);
+	await rename(temporary, path);
+	try {
+		await postJson(endpoint, payload);
+		await unlink(path);
+		return { delivered: true, path };
+	} catch {
+		return { delivered: false, path };
+	}
+}
+
+async function flushCollectorOutbox(): Promise<void> {
+	let names: string[];
+	try {
+		names = await readdir(collectorOutbox);
+	} catch {
+		return;
+	}
+	for (const name of names.filter((value) => value.endsWith(".json")).sort()) {
+		const path = join(collectorOutbox, name);
+		try {
+			const envelope = JSON.parse(await readFile(path, "utf8")) as {
+				endpoint?: unknown;
+				payload?: unknown;
+			};
+			if (
+				typeof envelope.endpoint !== "string" ||
+				!envelope.payload ||
+				typeof envelope.payload !== "object"
+			) {
+				await unlink(path);
+				continue;
+			}
+			await postJson(
+				envelope.endpoint,
+				envelope.payload as Record<string, unknown>,
+			);
+			await unlink(path);
+		} catch {
+			// Leave the envelope for the next retry.
+		}
+	}
+}
 
 function validRelativePath(value: string): boolean {
 	return (
@@ -222,12 +341,14 @@ export default function vllmFaultEvents(pi: ExtensionAPI): void {
 			deployment_key: Type.String(),
 			deployment_dir: Type.String(),
 			control_host: Type.Optional(Type.String()),
+			collector_endpoint: Type.Optional(Type.String()),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const sessionId = ctx.sessionManager.getSessionId();
 			routes.set(params.deployment_key, {
 				deploymentDir: params.deployment_dir,
 				controlHost: params.control_host,
+				collectorEndpoint: params.collector_endpoint,
 				sessionId,
 			});
 			return {
@@ -249,12 +370,93 @@ export default function vllmFaultEvents(pi: ExtensionAPI): void {
 		},
 	});
 
+	pi.registerTool({
+		name: "vllm_fault_publish_incident_event",
+		label: "Publish fault incident update",
+		description:
+			"Publish structured Agent diagnosis, recovery-plan, progress, or validation state to the central dashboard collector.",
+		parameters: Type.Object({
+			deployment_key: Type.String(),
+			incident_id: Type.String(),
+			event_type: Type.String(),
+			status: Type.String(),
+			summary: Type.Optional(Type.String()),
+			event_version: Type.Optional(Type.Number()),
+			diagnosis: Type.Optional(Type.Any()),
+			recovery_plan: Type.Optional(Type.Any()),
+			recovery: Type.Optional(Type.Any()),
+			validation: Type.Optional(Type.Any()),
+			evidence: Type.Optional(Type.Any()),
+		}),
+		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
+			const route = routes.get(params.deployment_key);
+			if (!route) {
+				throw new Error("deployment is not registered in the current Pi session");
+			}
+			if (!route.collectorEndpoint) {
+				throw new Error("collector_endpoint is not configured for this deployment");
+			}
+			const sessionId = ctx.sessionManager.getSessionId();
+			const payload: Record<string, unknown> = {
+				schema_version: 1,
+				event_id: "pi-" + randomUUID(),
+				source: "pi_agent",
+				actor_id: sessionId,
+				deployment_key: params.deployment_key,
+				incident_id: params.incident_id,
+				event_type: params.event_type,
+				status: params.status,
+				occurred_at: new Date().toISOString(),
+				...(params.summary ? { summary: params.summary } : {}),
+				...(params.event_version != null
+					? { event_version: params.event_version }
+					: {}),
+				...(params.diagnosis != null ? { diagnosis: params.diagnosis } : {}),
+				...(params.recovery_plan != null
+					? { recovery_plan: params.recovery_plan }
+					: {}),
+				...(params.recovery != null ? { recovery: params.recovery } : {}),
+				...(params.validation != null ? { validation: params.validation } : {}),
+				...(params.evidence != null ? { evidence: params.evidence } : {}),
+			};
+			const delivery = await queueCollectorEvent(route.collectorEndpoint, payload);
+			return {
+				content: [
+					{
+						type: "text",
+						text:
+							(delivery.delivered
+								? "已同步故障事件状态到中央看板："
+								: "中央看板暂不可达，事件已进入本地待发送队列：") +
+							params.incident_id +
+							" -> " +
+							params.status,
+					},
+				],
+				details: {
+					delivered: delivery.delivered,
+					outbox_path: delivery.delivered ? undefined : delivery.path,
+				},
+			};
+		},
+	});
+
 	pi.on("session_start", async (_event, ctx) => {
 		currentContext = ctx;
 		startServer(pi);
+		await flushCollectorOutbox();
+		if (!collectorRetryTimer) {
+			collectorRetryTimer = setInterval(() => {
+				void flushCollectorOutbox();
+			}, 10000);
+		}
 	});
 
 	pi.on("session_shutdown", async () => {
+		if (collectorRetryTimer) {
+			clearInterval(collectorRetryTimer);
+			collectorRetryTimer = undefined;
+		}
 		await stopServer();
 		currentContext = undefined;
 		routes.clear();

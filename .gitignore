@@ -10,3 +10,5 @@ scripts/
 !.agents/skills/**/scripts/**
 __pycache__/
 *.py[cod]
+dashboard-data/
+.pi/fault-dashboard-outbox/

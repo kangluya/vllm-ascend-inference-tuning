@@ -20,29 +20,29 @@ description: 为已验收的部署的模型服务初始化故障监控，持续�
 1. 确认部署已经通过验收，或完成已有部署的实机核对和接入验收；
 2. 生成独立的 `monitor-manifest.json`，为每个可独立恢复的模型服务分配 `deployment_key`；
 3. 按清单配置 deployment_mode、进程、容器或裸机进程、NPU、readiness、日志和业务探针；
-4. 登记 Pi Fault Events 路由并确认 `/health` 返回当前 deployment key；
+4. 登记 Pi Fault Events 路由并确认 `/health` 返回当前 deployment key；启用中央看板时同时登记 Collector 地址；
 5. 复制并启动 systemd 监控单元，确认 `monitor-state.json` 和心跳正常；
 6. 收到事件后读取 incident、部署报告和命令记录，重新复核现场；
 7. 选择最小安全恢复范围，执行恢复并完成 readiness、通信、模型身份和真实 completion 验收；
-8. 更新 incident 状态；服务停止时先停监控，再按逆依赖顺序停止服务。
+8. 更新 incident 状态，并通过 `vllm_fault_publish_incident_event` 同步诊断、恢复方案、处理进度和最终验收；服务停止时先停监控，再按逆依赖顺序停止服务。
 
-需要查看多机部署的健康状态时，可在控制宿主机启动只读面板。面板默认扫描
-`/data/boom/deployment`，也可以用 `--root` 指定部署根目录，或用 `--manifest`
-指定单个清单：
+需要汇聚多个控制宿主机的状态时，在中央机器启动 Collector 模式：
 
 ~~~bash
-python3 dashboard/dashboard_server.py --root /data/boom/deployment --bind 127.0.0.1 --port 8787
+python3 dashboard/dashboard_server.py --source collector --database ./dashboard-data/collector.db --bind 0.0.0.0 --port 8787
 ~~~
 
-面板只读取 `monitor-manifest.json`、`monitor-state.json` 和 `events/incident-*.json`，
-不执行探测、不执行恢复，也不采集真实业务吞吐、请求量或网关指标。
+监控进程通过 `dashboard_publish` 异步上报脱敏状态和事件；Collector 不可达时继续本地监控，
+并使用 `dashboard-outbox/` 重试。本地离线排查可使用 `--source files --root <path>`。
+面板不执行探测、不执行恢复，也不采集真实业务吞吐、请求量或网关指标。
 
 详细字段契约、探测规则、事件状态、恢复策略和会话恢复流程见 [故障监控与恢复](references/fault-monitoring-and-recovery.md)。
 
 ## 目录职责
 
 - `scripts/vllm_fault_monitor.py`：常驻探测进程，只探测和上报，不执行服务恢复；
-- `dashboard/dashboard_server.py`：只读面板后端，读取部署状态和事件并提供网页/API；
+- `dashboard/dashboard_server.py`：中央 Collector 和只读面板后端，接收多集群状态并提供网页/API；
+- `dashboard/collector_store.py`：SQLite 快照、事件当前状态和事件时间线存储；
 - `dashboard/web/`：面板静态页面，展示部署、服务、探针和故障事件；
 - `references/fault-monitoring-and-recovery.md`：监控清单、systemd、事件处理和恢复规则；
 - `tests/test_fault_monitor.py`：探测、事件状态、证据追加和依赖抑制测试；

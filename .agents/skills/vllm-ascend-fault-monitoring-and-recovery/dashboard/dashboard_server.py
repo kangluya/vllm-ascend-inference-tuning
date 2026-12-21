@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Serve a read-only health dashboard for fault-monitoring deployments.
+"""Serve the central collector and read-only fault-monitoring dashboard.
 
-The dashboard intentionally consumes the existing deployment artifacts instead
-of becoming another monitor or recovery controller. It reads monitor-state.json
-and incident files, and exposes only health/probe/recovery evidence. It does
-not collect real business traffic, gateway metrics, or execute recovery.
+Collector mode accepts sanitized monitor snapshots and incident lifecycle
+events into SQLite. Files mode remains available for local/offline inspection.
+Neither mode executes probes, recovery actions, or business traffic collection.
 """
 
 from __future__ import annotations
@@ -13,16 +12,23 @@ import argparse
 import json
 import logging
 import mimetypes
+import os
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
 from urllib.parse import unquote, urlparse
 
+try:
+    from .collector_store import CollectorValidationError, SQLiteCollectorStore
+except ImportError:  # Direct script execution.
+    from collector_store import CollectorValidationError, SQLiteCollectorStore
+
 LOGGER = logging.getLogger("fault_monitor_dashboard")
 RESOLVED_STATES = {"recovered", "recovered_degraded", "recovered_observed"}
 UNKNOWN_SIGNALS = {"probe_execution_error"}
 STATIC_ROOT = Path(__file__).with_name("web")
+MAX_INGEST_BODY_BYTES = 2 * 1024 * 1024
 
 
 def utc_now() -> str:
@@ -75,12 +81,16 @@ def _status_label(status: str) -> str:
         "unknown": "未知",
         "attention": "需关注",
         "no_data": "无数据",
+        "recovered_observed": "已观察恢复",
+        "recovered": "已恢复",
+        "recovered_degraded": "降级恢复",
     }.get(status, status or "未知")
 
 
 def _incident_status(item: Mapping[str, Any]) -> str:
-    if _text(item.get("status")) == "recovered_observed":
-        return "recovered_observed"
+    status = _text(item.get("status"))
+    if status in RESOLVED_STATES:
+        return status
     signals = {str(signal) for signal in _as_list(item.get("signals"))}
     if signals and signals.issubset(UNKNOWN_SIGNALS):
         return "unknown"
@@ -420,13 +430,243 @@ class DashboardRepository:
         )
 
 
+class CollectorDashboardRepository:
+    """Build the dashboard view from snapshots stored by the collector."""
+
+    def __init__(self, store: SQLiteCollectorStore) -> None:
+        self.store = store
+
+    @staticmethod
+    def _monitor_stale(snapshot: Mapping[str, Any]) -> bool:
+        manifest = _as_dict(snapshot.get("manifest"))
+        try:
+            interval = float(manifest.get("probe_interval_seconds", 30))
+        except (TypeError, ValueError):
+            interval = 30.0
+        age = _age_seconds(snapshot.get("_received_at"))
+        return age is None or age > max(90.0, interval * 3)
+
+    def _services(
+        self,
+        snapshot: Mapping[str, Any],
+        incidents: list[dict[str, Any]],
+        monitor_stale: bool,
+    ) -> list[dict[str, Any]]:
+        active_incidents = [
+            item
+            for item in incidents
+            if _text(item.get("status")) not in RESOLVED_STATES
+        ]
+        rows: list[dict[str, Any]] = []
+        for value in _as_list(snapshot.get("services")):
+            if not isinstance(value, Mapping):
+                continue
+            item = dict(value)
+            config = _as_dict(item.get("config"))
+            if not config:
+                config = _safe_service_config(item)
+            service_id = _text(
+                item.get("service_id") or config.get("service_id"), "unknown"
+            )
+            signals = [str(signal) for signal in _as_list(item.get("signals"))]
+            inconclusive = [
+                str(name) for name in _as_list(item.get("inconclusive_probes"))
+            ]
+            related = [
+                incident
+                for incident in active_incidents
+                if incident.get("service") == service_id
+                or service_id in _as_list(incident.get("affected_services"))
+            ]
+            has_fault = any(
+                incident.get("panel_status") == "fault" for incident in related
+            )
+            has_unknown = any(
+                incident.get("panel_status") == "unknown" for incident in related
+            )
+            if has_fault or signals and not set(signals).issubset(UNKNOWN_SIGNALS):
+                status = "fault"
+            elif has_unknown or signals or inconclusive:
+                status = "unknown"
+            elif monitor_stale:
+                status = "attention"
+            else:
+                status = _text(item.get("status"), "healthy")
+                if status not in {"healthy", "fault", "unknown", "attention"}:
+                    status = "healthy"
+            observation = _as_dict(item.get("observation"))
+            probe_results = _as_dict(
+                item.get("probe_results") or observation.get("probe_results")
+            )
+            rows.append(
+                {
+                    "service_id": service_id,
+                    "config": config,
+                    "status": status,
+                    "status_label": _status_label(status),
+                    "signals": signals,
+                    "inconclusive_probes": inconclusive,
+                    "observation": observation,
+                    "probe_results": probe_results,
+                    "incidents": related,
+                    "has_recorded_probe": bool(observation or probe_results),
+                }
+            )
+        return rows
+
+    def _snapshot(self, value: Mapping[str, Any]) -> dict[str, Any]:
+        snapshot = dict(value)
+        deployment_key = _text(snapshot.get("deployment_key"), "unknown")
+        incidents = self.store.incidents(deployment_key)
+        for incident in incidents:
+            incident["panel_status"] = _incident_status(incident)
+        active_incidents = [
+            incident
+            for incident in incidents
+            if _text(incident.get("status")) not in RESOLVED_STATES
+        ]
+        monitor_stale = self._monitor_stale(snapshot)
+        services = self._services(snapshot, incidents, monitor_stale)
+        fault_incidents = [
+            item for item in active_incidents if item.get("panel_status") == "fault"
+        ]
+        unknown_incidents = [
+            item
+            for item in active_incidents
+            if item.get("panel_status") == "unknown"
+        ]
+        if fault_incidents or any(item["status"] == "fault" for item in services):
+            status = "fault"
+        elif unknown_incidents or any(
+            item["status"] == "unknown" for item in services
+        ):
+            status = "unknown"
+        elif monitor_stale:
+            status = "attention"
+        elif services:
+            status = "healthy"
+        else:
+            status = "no_data"
+
+        monitor = _as_dict(snapshot.get("monitor"))
+        manifest = _as_dict(snapshot.get("manifest"))
+        probe_round = _as_dict(snapshot.get("probe_round"))
+        pending_agent_statuses = [
+            _text(item.get("agent_status"))
+            for item in incidents
+            if item.get("agent_status")
+            and _text(item.get("agent_status"))
+            not in {"recovered", "recovered_degraded", "failed"}
+        ]
+        return {
+            "deployment_key": deployment_key,
+            "deployment_dir": "collector://" + _text(
+                snapshot.get("monitor_id"), deployment_key
+            ),
+            "source_label": _text(snapshot.get("monitor_id"), deployment_key),
+            "status": status,
+            "status_label": _status_label(status),
+            "agent_status": pending_agent_statuses[0] if pending_agent_statuses else "idle",
+            "monitor_status": _text(monitor.get("status"), "no_data"),
+            "monitor_updated_at": monitor.get("updated_at") or snapshot.get("observed_at"),
+            "heartbeat_age_seconds": _age_seconds(snapshot.get("_received_at")),
+            "monitor_stale": monitor_stale,
+            "heartbeat_count": monitor.get("heartbeat_count"),
+            "probe_round": probe_round,
+            "services": services,
+            "incidents": incidents,
+            "active_incidents": active_incidents,
+            "active_fault_count": len(fault_incidents),
+            "active_unknown_count": len(unknown_incidents),
+            "service_count": len(services),
+            "healthy_service_count": sum(
+                1 for service in services if service["status"] == "healthy"
+            ),
+            "unknown_service_count": sum(
+                1 for service in services if service["status"] == "unknown"
+            ),
+            "fault_service_count": sum(
+                1 for service in services if service["status"] == "fault"
+            ),
+            "manifest": manifest,
+        }
+
+    def snapshots(self) -> list[dict[str, Any]]:
+        return [self._snapshot(item) for item in self.store.snapshots()]
+
+    def dashboard(self) -> dict[str, Any]:
+        deployments = self.snapshots()
+        incidents = [
+            {**item, "deployment_key": deployment["deployment_key"]}
+            for deployment in deployments
+            for item in deployment.get("incidents", [])
+        ]
+        incidents.sort(
+            key=lambda item: _text(item.get("updated_at") or item.get("detected_at")),
+            reverse=True,
+        )
+        return {
+            "generated_at": utc_now(),
+            "source": "central_collector",
+            "scope": "health_and_fault_monitoring",
+            "business_traffic_metrics": False,
+            "gateway_metrics": False,
+            "summary": {
+                "deployment_count": len(deployments),
+                "healthy_count": sum(
+                    1 for item in deployments if item.get("status") == "healthy"
+                ),
+                "fault_count": sum(
+                    1 for item in deployments if item.get("status") == "fault"
+                ),
+                "unknown_count": sum(
+                    1 for item in deployments if item.get("status") == "unknown"
+                ),
+                "no_data_count": sum(
+                    1 for item in deployments if item.get("status") == "no_data"
+                ),
+                "attention_count": sum(
+                    1 for item in deployments if item.get("status") == "attention"
+                ),
+                "active_incident_count": sum(
+                    len(item.get("active_incidents", [])) for item in deployments
+                ),
+            },
+            "deployments": deployments,
+            "incidents": incidents,
+        }
+
+    def deployment(self, deployment_key: str) -> dict[str, Any] | None:
+        return next(
+            (
+                item
+                for item in self.snapshots()
+                if item.get("deployment_key") == deployment_key
+            ),
+            None,
+        )
+
+    def incident(
+        self, deployment_key: str, incident_id: str
+    ) -> dict[str, Any] | None:
+        value = self.store.incident(deployment_key, incident_id)
+        if value is not None:
+            value["panel_status"] = _incident_status(value)
+        return value
+
+
 def _json_bytes(payload: Any) -> bytes:
     return (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
 
-def make_handler(repository: DashboardRepository) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    repository: Any,
+    *,
+    collector_store: SQLiteCollectorStore | None = None,
+    ingest_token: str | None = None,
+) -> type[BaseHTTPRequestHandler]:
     class DashboardHandler(BaseHTTPRequestHandler):
-        server_version = "FaultMonitorDashboard/1.0"
+        server_version = "FaultMonitorDashboard/2.0"
 
         def _send_bytes(self, status: int, body: bytes, content_type: str) -> None:
             self.send_response(status)
@@ -438,6 +678,24 @@ def make_handler(repository: DashboardRepository) -> type[BaseHTTPRequestHandler
 
         def _send_json(self, status: int, payload: Any) -> None:
             self._send_bytes(status, _json_bytes(payload), "application/json; charset=utf-8")
+
+        def _authorized(self) -> bool:
+            if not ingest_token:
+                return True
+            return self.headers.get("Authorization") == f"Bearer {ingest_token}"
+
+        def _read_json_body(self) -> Any:
+            raw_length = self.headers.get("Content-Length")
+            try:
+                length = int(raw_length or "0")
+            except ValueError as exc:
+                raise CollectorValidationError("invalid Content-Length") from exc
+            if length <= 0 or length > MAX_INGEST_BODY_BYTES:
+                raise CollectorValidationError("invalid request body size")
+            try:
+                return json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise CollectorValidationError("request body must be JSON") from exc
 
         def _serve_static(self, relative_path: str) -> None:
             requested = (STATIC_ROOT / relative_path).resolve()
@@ -471,13 +729,71 @@ def make_handler(repository: DashboardRepository) -> type[BaseHTTPRequestHandler
                 else:
                     self._send_json(200, deployment)
                 return
+            if path.startswith("/api/v1/incidents/") and hasattr(
+                repository, "incident"
+            ):
+                parts = path.removeprefix("/api/v1/incidents/").split("/", 1)
+                if len(parts) != 2:
+                    self._send_json(404, {"error": "incident_not_found"})
+                    return
+                incident = repository.incident(parts[0], parts[1])
+                if incident is None:
+                    self._send_json(404, {"error": "incident_not_found"})
+                else:
+                    self._send_json(200, incident)
+                return
             if path == "/" or path == "/index.html":
                 self._serve_static("index.html")
+                return
+            if path == "/favicon.ico":
+                self._send_bytes(204, b"", "image/x-icon")
                 return
             if path.startswith("/static/"):
                 self._serve_static(path.removeprefix("/static/"))
                 return
             self._send_json(404, {"error": "not_found"})
+
+        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
+            if collector_store is None:
+                self._send_json(404, {"accepted": False, "status": "not_found"})
+                return
+            if not self._authorized():
+                self._send_json(401, {"accepted": False, "status": "unauthorized"})
+                return
+            path = unquote(urlparse(self.path).path)
+            try:
+                payload = self._read_json_body()
+                if path == "/api/v1/monitor/snapshots":
+                    result = collector_store.ingest_snapshot(payload)
+                elif path == "/api/v1/incidents/events":
+                    result = collector_store.ingest_event(payload)
+                else:
+                    self._send_json(
+                        404, {"accepted": False, "status": "not_found"}
+                    )
+                    return
+            except CollectorValidationError as exc:
+                self._send_json(
+                    400,
+                    {
+                        "accepted": False,
+                        "status": "invalid_request",
+                        "error": str(exc),
+                    },
+                )
+                return
+            except Exception as exc:
+                LOGGER.exception("collector ingest failed")
+                self._send_json(
+                    503,
+                    {
+                        "accepted": False,
+                        "status": "storage_unavailable",
+                        "error": str(exc),
+                    },
+                )
+                return
+            self._send_json(202, result)
 
         def log_message(self, format: str, *args: Any) -> None:
             LOGGER.info("%s - %s", self.address_string(), format % args)
@@ -487,17 +803,33 @@ def make_handler(repository: DashboardRepository) -> type[BaseHTTPRequestHandler
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--source",
+        choices=("collector", "files"),
+        default="collector",
+        help="collector uses SQLite ingest data; files scans local deployment artifacts",
+    )
     source = parser.add_mutually_exclusive_group()
     source.add_argument(
         "--root",
         type=Path,
-        default=Path("/data/boom/deployment"),
-        help="root containing deployment directories (default: /data/boom/deployment)",
+        help="root containing deployment directories in files mode",
     )
     source.add_argument(
         "--manifest",
         type=Path,
         help="read one explicit monitor-manifest.json instead of scanning --root",
+    )
+    parser.add_argument(
+        "--database",
+        type=Path,
+        default=Path("dashboard-data/collector.db"),
+        help="SQLite database used in collector mode",
+    )
+    parser.add_argument(
+        "--ingest-token-env",
+        default="BOOM_DASHBOARD_TOKEN",
+        help="environment variable containing the optional ingest bearer token",
     )
     parser.add_argument("--bind", default="127.0.0.1", help="listen address")
     parser.add_argument("--port", type=int, default=8787, help="listen port")
@@ -515,8 +847,25 @@ def main() -> None:
         level=getattr(logging, args.log_level),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    repository = DashboardRepository(root=None if args.manifest else args.root, manifest=args.manifest)
-    server = ThreadingHTTPServer((args.bind, args.port), make_handler(repository))
+    store: SQLiteCollectorStore | None = None
+    if args.source == "collector":
+        store = SQLiteCollectorStore(args.database)
+        repository: Any = CollectorDashboardRepository(store)
+    else:
+        root = args.root or Path("/data/boom/deployment")
+        repository = DashboardRepository(
+            root=None if args.manifest else root,
+            manifest=args.manifest,
+        )
+    ingest_token = os.environ.get(args.ingest_token_env) if store else None
+    server = ThreadingHTTPServer(
+        (args.bind, args.port),
+        make_handler(
+            repository,
+            collector_store=store,
+            ingest_token=ingest_token,
+        ),
+    )
     LOGGER.info("fault monitor dashboard listening on http://%s:%s", args.bind, args.port)
     try:
         server.serve_forever()
@@ -524,6 +873,8 @@ def main() -> None:
         LOGGER.info("dashboard stopped")
     finally:
         server.server_close()
+        if store is not None:
+            store.close()
 
 
 if __name__ == "__main__":

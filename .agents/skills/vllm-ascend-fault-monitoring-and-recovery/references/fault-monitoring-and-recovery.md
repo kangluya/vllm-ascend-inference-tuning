@@ -26,28 +26,45 @@
 存在多个能够独立停止、重建和验收的模型服务部署时，对每个模型服务部署分别执行以下步骤。每个模型服务部署使用独立的 `deployment_key`、部署目录、monitor-manifest.json 和 systemd 单元；同一模型服务部署内部必须共同恢复的 Master/Worker 或 Prefill/Decode/Proxy/Mooncake 作为服务组件继续放在同一份清单的 `services` 数组中。多个模型服务部署可以运行在同一台控制宿主机并共享监控脚本和 Pi 通知地址，但 monitor-state.json、events、deployment_report.json 和 commands.log 必须按 deployment_key 隔离。
 
 1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的 deployment_mode、节点、容器或裸机进程、recovery_group、基于实机进程身份生成的必填进程检查命令、readiness、NPU 和可选日志/业务探针命令；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
-2. 调用 Pi Extension 的 vllm_fault_register_deployment 注册 deployment_key 到当前 Pi 会话；从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
+2. 调用 Pi Extension 的 vllm_fault_register_deployment 注册 deployment_key 到当前 Pi 会话；启用中央看板时同时传入 Collector 基础地址 `collector_endpoint`。从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
 3. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；监控单元只管理监控进程，不代表被监控的裸机服务必须由 systemd 管理；
 4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
-5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。
+5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件；配置 `dashboard_publish` 时，每轮完整巡检后还会异步向中央 Collector 上报脱敏状态快照，并在事件变化时上报事件状态。Collector 不可达不会阻塞探针，未发送数据保存在部署目录的 `dashboard-outbox/` 中等待重试。
 
-### 1.5 只读故障监测面板
+### 1.5 中央故障监测面板
 
-面板是可选的观察入口，不改变监控进程和 Agent 的职责边界。它读取每个部署目录中的
-`monitor-manifest.json`、`monitor-state.json` 和 `events/incident-*.json`，展示部署状态、
-服务状态、最近一轮探针结果、unknown 原因、活动事件和恢复记录。面板不执行 SSH、探测、
-重启或其他恢复动作，也不采集真实业务吞吐、请求量、token 计量或网关指标。
+面板是可选的观察入口，不改变监控进程和 Agent 的职责边界。默认使用中央 Collector 模式：
+远程监控进程上报心跳、结构化探针结果和事件；Pi/Agent 上报诊断、恢复方案、处理进度和
+最终验收结果；网页只读取 Collector 的 SQLite 数据。面板不执行 SSH、探测、重启或其他
+恢复动作，也不采集真实业务吞吐、请求量、token 计量或网关指标。
 
-启动面板时，默认扫描 `/data/boom/deployment`；用户可以指定部署根目录或单个清单：
+实验阶段可以在 Pi 所在电脑上启动 Collector：
 
 ~~~bash
-python3 dashboard/dashboard_server.py --root /data/boom/deployment --bind 127.0.0.1 --port 8787
-python3 dashboard/dashboard_server.py --manifest /path/to/monitor-manifest.json --port 8787
+export BOOM_DASHBOARD_TOKEN='<shared-ingest-token>'
+python3 dashboard/dashboard_server.py \
+  --source collector \
+  --database ./dashboard-data/collector.db \
+  --bind 0.0.0.0 \
+  --port 8787
 ~~~
 
-面板后端为无第三方依赖的 Python 标准库 HTTP 服务。`--root` 会递归查找
-`monitor-manifest.json`；`--manifest` 适合只观察单个部署。面板使用只读 API，不能替代
-Pi Extension 的故障事件通知和 Agent 的复核恢复流程。
+远程监控清单中的 `dashboard_publish.endpoint` 填写监控宿主机可访问的 Collector 基础地址，
+例如 `http://192.168.1.100:8787`。同一个 `BOOM_DASHBOARD_TOKEN` 通过监控 systemd 环境和
+Pi 进程环境提供，不写入清单。正式对外提供看板时，必须在 Collector 前增加 HTTPS、认证
+和访问控制，不得把无认证的标准库 HTTP 服务直接暴露到公网。
+
+本地文件读取模式继续作为兼容和离线排查入口：
+
+~~~bash
+python3 dashboard/dashboard_server.py --source files --root /data/boom/deployment --bind 127.0.0.1 --port 8787
+python3 dashboard/dashboard_server.py --source files --manifest /path/to/monitor-manifest.json --port 8787
+~~~
+
+Collector 提供 `POST /api/v1/monitor/snapshots` 和 `POST /api/v1/incidents/events` 写入接口；
+看板使用只读查询 API。Pi/Agent 在诊断开始、诊断完成、等待用户、执行恢复、开始验收和
+最终恢复时调用 `vllm_fault_publish_incident_event`，把结构化诊断和恢复步骤同步到看板。
+Collector 暂时不可达时，Pi Extension 将事件保存在 `.pi/fault-dashboard-outbox/` 并每 10 秒重试。
 
 ### 1.4 Pi Extension 的单会话监听限制
 
@@ -73,13 +90,16 @@ Pi Extension 的故障事件通知和 Agent 的复核恢复流程。
 ~~~ini
 [Service]
 Type=simple
+EnvironmentFile=-/etc/boom/fault-monitor.env
 ExecStart=/usr/bin/python3 /data/boom/deployment/vllm_fault_monitor.py --manifest /data/boom/deployment/<deployment_key>/monitor-manifest.json
 Restart=on-failure
 RestartSec=5
 KillMode=control-group
 ~~~
 
-示例中的 `<deployment_key>` 必须替换为当前模型服务部署的实际值。Agent 必须先完成 deployment_key 路由登记再启动 systemd 单元。用户主动停止监控时先停止该单元，防止 systemd 自动重新拉起监控进程，再使用 monitor-state.json 校验并精确处理当前进程。
+示例中的 `<deployment_key>` 必须替换为当前模型服务部署的实际值。启用中央看板时，
+`/etc/boom/fault-monitor.env` 以 `0600` 权限保存 `BOOM_DASHBOARD_TOKEN=<token>`；未启用时该文件可以不存在。
+Agent 必须先完成 deployment_key 路由登记再启动 systemd 单元。用户主动停止监控时先停止该单元，防止 systemd 自动重新拉起监控进程，再使用 monitor-state.json 校验并精确处理当前进程。
 
 ## 3. 监控清单契约（monitor-manifest.json）
 
@@ -99,6 +119,11 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
   "agent_notify": {
     "transport": "http",
     "endpoint": "http://<pi-host-ip>:8765/v1/fault-events"
+  },
+  "dashboard_publish": {
+    "endpoint": "http://<collector-host-ip>:8787",
+    "token_env": "BOOM_DASHBOARD_TOKEN",
+    "timeout_seconds": 5
   },
   "probe_timeout_seconds": 20,
   "probe_interval_seconds": 30,
@@ -194,6 +219,9 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - deployment_dir：控制宿主机上当前模型服务部署的独立目录。未指定时默认使用 `/data/boom/deployment/<deployment_key>`；用户指定其他目录时使用用户指定的绝对路径。多个可独立恢复的模型服务部署不得共用该目录，避免 monitor-state.json 和 events 相互覆盖；
 - control_host.ssh_target：Agent 从 Pi 容器通过 SSH 读取事件和部署资料时使用的目标；
 - agent_notify.endpoint：监控进程向 Pi Extension 上报事件的 HTTP 地址，必须是监控进程可送达的地址。Pi Extension 在拥有监听器的 Pi 会话期间固定监听 `0.0.0.0:8765`；清单默认使用控制宿主机可达的 Pi 所在机器实际 IP，例如 `http://192.168.1.100:8765/v1/fault-events`，不得把监听地址 `0.0.0.0` 写入 endpoint。直连不可达时，才使用 Pi 主动建立的 SSH 反向隧道，并把 endpoint 配置为控制宿主机上的隧道落点。后续 Pi 会话不能复用同一监听端口，必须切换端口所有权并重新登记路由后才能接管。通知接口无认证，只适用于受控网络，不得暴露到公网或其他不受信任网络；
+- `dashboard_publish.endpoint`：可选的中央 Collector 基础地址，不包含具体 API 路径。监控进程每轮完整巡检后向 `<endpoint>/api/v1/monitor/snapshots` 上报脱敏快照，并在事件变化时向 `<endpoint>/api/v1/incidents/events` 上报事件；未配置时不启用中央上报，本地监控和 Pi 通知保持不变；
+- `dashboard_publish.token_env`：保存 Collector Bearer Token 的环境变量名，默认 `BOOM_DASHBOARD_TOKEN`。清单只记录环境变量名，不能记录 Token 值；
+- `dashboard_publish.timeout_seconds`：单次中央上报的网络等待时间，默认 5 秒。上报在独立线程执行，失败数据保存在 `deployment_dir/dashboard-outbox/`，不能阻塞探针循环；
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；
 - `probe_interval_seconds` 控制基础全量巡检周期；
 - `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行部署形态对应的状态检查、进程、readiness、NPU 和日志探测，直到业务探测周期到期；

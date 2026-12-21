@@ -3,9 +3,15 @@ import tempfile
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
-from urllib.request import urlopen
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
 
-from dashboard.dashboard_server import DashboardRepository, make_handler
+from dashboard.collector_store import SQLiteCollectorStore
+from dashboard.dashboard_server import (
+    CollectorDashboardRepository,
+    DashboardRepository,
+    make_handler,
+)
 from http.server import ThreadingHTTPServer
 
 
@@ -195,6 +201,186 @@ class DashboardRepositoryTests(unittest.TestCase):
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_collector_combines_monitor_snapshot_and_agent_diagnosis(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_snapshot(
+                    {
+                        "schema_version": 1,
+                        "deployment_key": "deployment-1",
+                        "monitor_id": "control-host-a",
+                        "sequence": 7,
+                        "observed_at": datetime.now(timezone.utc).isoformat(),
+                        "monitor": {
+                            "status": "running",
+                            "heartbeat_count": 7,
+                            "updated_at": datetime.now(timezone.utc).isoformat(),
+                        },
+                        "manifest": {"probe_interval_seconds": 30},
+                        "services": [
+                            {
+                                "service_id": "decode-0",
+                                "config": {
+                                    "service_id": "decode-0",
+                                    "role": "decode",
+                                    "host": "node-a",
+                                },
+                                "signals": ["process_missing"],
+                                "inconclusive_probes": [],
+                                "observation": {
+                                    "process_present": False,
+                                    "probe_results": {
+                                        "process": {
+                                            "outcome": "failed",
+                                            "kind": "process_not_found",
+                                        }
+                                    },
+                                },
+                            }
+                        ],
+                        "incidents": [
+                            {
+                                "incident_id": "incident-1",
+                                "status": "detected",
+                                "service": "decode-0",
+                                "signals": ["process_missing"],
+                                "updated_at": "2026-12-20T10:00:00+00:00",
+                            }
+                        ],
+                    }
+                )
+                store.ingest_event(
+                    {
+                        "schema_version": 1,
+                        "event_id": "agent-event-1",
+                        "source": "pi_agent",
+                        "actor_id": "pi-session-1",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "diagnosis_completed",
+                        "status": "waiting_for_user",
+                        "occurred_at": "2026-12-20T10:01:00+00:00",
+                        "diagnosis": {
+                            "summary": "服务进程退出",
+                            "root_cause_category": "process_crashed",
+                            "confidence": "high",
+                        },
+                        "recovery_plan": {
+                            "strategy": "restart_service",
+                            "steps": [{"title": "重启服务", "status": "pending"}],
+                        },
+                    }
+                )
+
+                repository = CollectorDashboardRepository(store)
+                dashboard = repository.dashboard()
+                deployment = dashboard["deployments"][0]
+                incident = deployment["incidents"][0]
+
+                self.assertEqual(deployment["status"], "fault")
+                self.assertEqual(deployment["agent_status"], "waiting_for_user")
+                self.assertEqual(incident["diagnosis"]["confidence"], "high")
+                self.assertEqual(
+                    incident["recovery_plan"]["strategy"], "restart_service"
+                )
+                store.ingest_snapshot(
+                    {
+                        "schema_version": 1,
+                        "deployment_key": "deployment-1",
+                        "monitor_id": "control-host-a",
+                        "sequence": 8,
+                        "observed_at": "2026-12-20T10:02:00+00:00",
+                        "monitor": {"status": "running", "heartbeat_count": 8},
+                        "manifest": {"probe_interval_seconds": 30},
+                        "services": [
+                            {
+                                "service_id": "decode-0",
+                                "config": {"service_id": "decode-0"},
+                                "signals": [],
+                                "inconclusive_probes": [],
+                                "observation": {
+                                    "process_present": True,
+                                    "probe_results": {
+                                        "process": {"outcome": "ok", "kind": "ok"}
+                                    },
+                                },
+                            }
+                        ],
+                        "incidents": [
+                            {
+                                "incident_id": "incident-1",
+                                "status": "recovered_observed",
+                                "service": "decode-0",
+                                "signals": ["process_missing"],
+                                "updated_at": "2026-12-20T10:02:00+00:00",
+                            }
+                        ],
+                    }
+                )
+                recovered = repository.dashboard()["deployments"][0]
+                self.assertEqual(recovered["status"], "healthy")
+                self.assertEqual(recovered["agent_status"], "waiting_for_user")
+                detail = repository.incident("deployment-1", "incident-1")
+                self.assertEqual(len(detail["timeline"]), 1)
+            finally:
+                store.close()
+
+    def test_collector_http_ingest_requires_configured_token(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            repository = CollectorDashboardRepository(store)
+            server = ThreadingHTTPServer(
+                ("127.0.0.1", 0),
+                make_handler(
+                    repository,
+                    collector_store=store,
+                    ingest_token="secret-token",
+                ),
+            )
+            try:
+                port = server.server_address[1]
+                import threading
+
+                thread = threading.Thread(target=server.serve_forever, daemon=True)
+                thread.start()
+                body = json.dumps(
+                    {
+                        "deployment_key": "deployment-1",
+                        "monitor_id": "host-a",
+                        "sequence": 1,
+                        "observed_at": datetime.now(timezone.utc).isoformat(),
+                        "services": [],
+                        "incidents": [],
+                    }
+                ).encode("utf-8")
+                unauthorized = Request(
+                    f"http://127.0.0.1:{port}/api/v1/monitor/snapshots",
+                    data=body,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(unauthorized)
+                self.assertEqual(error.exception.code, 401)
+
+                authorized = Request(
+                    f"http://127.0.0.1:{port}/api/v1/monitor/snapshots",
+                    data=body,
+                    headers={
+                        "Content-Type": "application/json",
+                        "Authorization": "Bearer secret-token",
+                    },
+                    method="POST",
+                )
+                with urlopen(authorized) as response:
+                    self.assertEqual(response.status, 202)
+                self.assertEqual(repository.dashboard()["summary"]["deployment_count"], 1)
+            finally:
+                server.shutdown()
+                server.server_close()
+                store.close()
 
 
 if __name__ == "__main__":

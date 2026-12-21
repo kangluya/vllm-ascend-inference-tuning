@@ -365,6 +365,69 @@ class FaultProbeTests(unittest.TestCase):
 
 
 class FaultMonitorTests(unittest.TestCase):
+    def test_dashboard_snapshot_is_sanitized_and_persisted_to_outbox(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = {
+                "service_id": "decode-0",
+                "host": "node-a",
+                "container": "decode-0",
+                "role": "decode",
+                "process_check_command": [
+                    "docker",
+                    "exec",
+                    "decode-0",
+                    "pgrep",
+                    "-af",
+                    "vllm",
+                ],
+            }
+            manifest_path = root / "monitor-manifest.json"
+            atomic_write_json(
+                manifest_path,
+                {
+                    "deployment_key": "deployment-1",
+                    "deployment_dir": str(root),
+                    "dashboard_publish": {"endpoint": "http://127.0.0.1:8787"},
+                    "services": [service],
+                },
+            )
+            monitor = Monitor(manifest_path)
+            monitor.heartbeat_count = 3
+            monitor.state = {
+                "status": "running",
+                "heartbeat_count": 3,
+                "updated_at": "2026-12-20T10:00:00+00:00",
+                "probe_round": {
+                    "sequence": 3,
+                    "status": "completed",
+                    "completed_at": "2026-12-20T10:00:00+00:00",
+                    "service_results": [
+                        {
+                            "service_id": "decode-0",
+                            "signals": [],
+                            "inconclusive_probes": [],
+                            "observation": {
+                                "process_present": True,
+                                "probe_results": {
+                                    "process": {"outcome": "ok", "kind": "ok"}
+                                },
+                            },
+                        }
+                    ],
+                },
+            }
+
+            snapshot = monitor.dashboard_snapshot()
+            monitor.dashboard_publisher.enqueue_snapshot(snapshot)
+
+            self.assertNotIn(
+                "process_check_command", snapshot["services"][0]["config"]
+            )
+            envelope = read_json(root / "dashboard-outbox" / "snapshot-latest.json", {})
+            self.assertEqual(envelope["kind"], "snapshot")
+            self.assertEqual(envelope["payload"]["sequence"], 3)
+
     def test_probe_round_writes_start_and_completion_heartbeat(self) -> None:
         service = {
             "service_id": "decode-0",
