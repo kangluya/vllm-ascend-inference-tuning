@@ -61,6 +61,88 @@ def _event_key(payload: Mapping[str, Any]) -> str:
     return "event-" + digest
 
 
+def _list_value(value: Any) -> list[Any]:
+    if value is None:
+        return []
+    return list(value) if isinstance(value, list) else [value]
+
+
+def _string_list(value: Any, field: str) -> None:
+    if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+        raise CollectorValidationError(f"{field} must be an array of strings")
+
+
+def _validate_diagnosis(value: Any) -> None:
+    diagnosis = _mapping(value, "diagnosis")
+    for field in ("summary", "root_cause_category", "root_cause"):
+        if not isinstance(diagnosis.get(field), str) or not diagnosis[field].strip():
+            raise CollectorValidationError(f"diagnosis.{field} is required")
+    _string_list(diagnosis.get("evidence"), "diagnosis.evidence")
+    for field in ("uncertainties", "excluded_hypotheses"):
+        if field in diagnosis:
+            _string_list(diagnosis[field], f"diagnosis.{field}")
+
+
+def _validate_recovery_plan(value: Any) -> None:
+    plan = _mapping(value, "recovery_plan")
+    if not isinstance(plan.get("strategy"), str) or not plan["strategy"].strip():
+        raise CollectorValidationError("recovery_plan.strategy is required")
+    if not isinstance(plan.get("requires_user_approval"), bool):
+        raise CollectorValidationError(
+            "recovery_plan.requires_user_approval is required"
+        )
+    steps = plan.get("steps")
+    if not isinstance(steps, list):
+        raise CollectorValidationError("recovery_plan.steps must be an array")
+    for index, value in enumerate(steps):
+        step = _mapping(value, f"recovery_plan.steps[{index}]")
+        for field in ("title", "status"):
+            if not isinstance(step.get(field), str) or not step[field].strip():
+                raise CollectorValidationError(
+                    f"recovery_plan.steps[{index}].{field} is required"
+                )
+
+
+def _monitor_observation_signature(payload: Mapping[str, Any]) -> str | None:
+    if (
+        payload.get("source") != "monitor"
+        or payload.get("event_type") != "incident_observed"
+    ):
+        return None
+    material = {
+        "service": payload.get("service"),
+        "node": payload.get("node"),
+        "recovery_group": payload.get("recovery_group"),
+        "affected_services": sorted(
+            str(item) for item in _list_value(payload.get("affected_services"))
+        ),
+        "signals": sorted(
+            str(item) for item in _list_value(payload.get("signals"))
+        ),
+    }
+    return hashlib.sha256(_json(material).encode("utf-8")).hexdigest()
+
+
+def _coalesce_timeline(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for event in events:
+        signature = _monitor_observation_signature(event)
+        previous = result[-1] if result else None
+        if (
+            signature is not None
+            and previous is not None
+            and _monitor_observation_signature(previous) == signature
+        ):
+            previous["repeat_count"] = int(previous.get("repeat_count") or 1) + 1
+            previous["last_occurred_at"] = event.get("occurred_at")
+            continue
+        item = dict(event)
+        if signature is not None:
+            item["repeat_count"] = 1
+        result.append(item)
+    return result
+
+
 def _newer_or_equal(incoming: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
     incoming_time = str(
         incoming.get("updated_at")
@@ -265,6 +347,10 @@ class SQLiteCollectorStore:
                 raise CollectorValidationError(
                     f"source {source} cannot publish status {status}"
                 )
+        if payload.get("diagnosis") is not None:
+            _validate_diagnosis(payload["diagnosis"])
+        if payload.get("recovery_plan") is not None:
+            _validate_recovery_plan(payload["recovery_plan"])
         occurred_at = str(payload.get("occurred_at") or utc_now())
         event_version = payload.get("event_version")
         if event_version is not None and (
@@ -277,6 +363,27 @@ class SQLiteCollectorStore:
         received_at = utc_now()
 
         with self._lock:
+            signature = _monitor_observation_signature(payload)
+            if signature is not None:
+                row = self._connection.execute(
+                    """
+                    SELECT event_key, payload_json FROM incident_events
+                    WHERE deployment_key = ? AND incident_id = ?
+                      AND source = 'monitor' AND event_type = 'incident_observed'
+                    ORDER BY occurred_at DESC, received_at DESC LIMIT 1
+                    """,
+                    (deployment_key, incident_id),
+                ).fetchone()
+                if row is not None and _monitor_observation_signature(
+                    json.loads(row["payload_json"])
+                ) == signature:
+                    return {
+                        "accepted": True,
+                        "status": "coalesced",
+                        "deployment_key": deployment_key,
+                        "incident_id": incident_id,
+                        "event_key": row["event_key"],
+                    }
             cursor = self._connection.execute(
                 """
                 INSERT OR IGNORE INTO incident_events (
@@ -379,5 +486,7 @@ class SQLiteCollectorStore:
                 """,
                 (deployment_key, incident_id),
             ).fetchall()
-        current["timeline"] = [json.loads(row["payload_json"]) for row in rows]
+        current["timeline"] = _coalesce_timeline(
+            [json.loads(row["payload_json"]) for row in rows]
+        )
         return current

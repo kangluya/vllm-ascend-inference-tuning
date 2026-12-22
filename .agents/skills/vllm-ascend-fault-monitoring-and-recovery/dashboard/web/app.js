@@ -242,7 +242,7 @@ function incidentSummary(incident) {
     if (value) return `验收：${value}`;
   }
   if (diagnosis && typeof diagnosis === "object") {
-    const value = diagnosis.conclusion || diagnosis.summary || diagnosis.status;
+    const value = diagnosis.summary || diagnosis.status;
     if (value) return `诊断：${value}`;
   }
   return incident.status === "detected" ? "等待 Agent 复核" : "暂无恢复摘要";
@@ -272,25 +272,28 @@ function renderDiagnosis(incident) {
   const confidence = diagnosis.confidence ? tag(`置信度：${diagnosis.confidence}`, "amber") : "";
   return `<section class="incident-section">
     <div class="subsection-title">Agent 诊断</div>
-    <div class="diagnosis-header"><strong>${escapeHtml(diagnosis.summary || diagnosis.conclusion || "诊断已完成")}</strong>${confidence}</div>
+    <div class="diagnosis-header"><strong>${escapeHtml(diagnosis.summary || "诊断已完成")}</strong>${confidence}</div>
     <dl class="incident-facts">
-      <div><dt>根因分类</dt><dd>${escapeHtml(diagnosis.root_cause_category || "未分类")}</dd></div>
-      <div><dt>原因说明</dt><dd>${escapeHtml(diagnosis.root_cause || diagnosis.reason || "暂无说明")}</dd></div>
+      <div><dt>根因分类</dt><dd>${escapeHtml(diagnosis.root_cause_category)}</dd></div>
+      <div><dt>原因说明</dt><dd>${escapeHtml(diagnosis.root_cause)}</dd></div>
     </dl>
     <div class="minor-heading">诊断证据</div>${listItems(diagnosis.evidence, "暂无诊断证据")}
     ${diagnosis.uncertainties ? `<div class="minor-heading">待确认项</div>${listItems(diagnosis.uncertainties, "无待确认项")}` : ""}
+    ${diagnosis.excluded_hypotheses ? `<div class="minor-heading">已排除假设</div>${listItems(diagnosis.excluded_hypotheses, "无")}` : ""}
   </section>`;
 }
 
 function renderRecoveryPlan(incident) {
-  const plan = incident?.recovery_plan || incident?.recovery;
+  const plan = incident?.recovery_plan;
   if (!plan || typeof plan !== "object") {
     return `<section class="incident-section"><div class="subsection-title">恢复方案</div><div class="empty-inline">Agent 尚未提交恢复方案。</div></section>`;
   }
-  const steps = Array.isArray(plan.steps) ? plan.steps : [];
+  const steps = Array.isArray(plan.steps) ? plan.steps.map((step) => (
+    typeof step === "string" ? { title: step, status: "pending" } : step
+  )) : [];
   return `<section class="incident-section">
     <div class="subsection-title">恢复方案</div>
-    <div class="plan-summary"><strong>${escapeHtml(plan.strategy || plan.action || "待确定策略")}</strong>${plan.requires_user_approval ? tag("需要用户确认", "amber") : tag("无需额外确认", "green")}</div>
+    <div class="plan-summary"><strong>${escapeHtml(plan.strategy)}</strong>${plan.requires_user_approval ? tag("需要用户确认", "amber") : tag("无需额外确认", "green")}</div>
     <div class="plan-steps">${steps.length ? steps.map((step, index) => `<div class="plan-step ${escapeHtml(step.status || "pending")}">
       <div class="step-index">${index + 1}</div>
       <div class="step-body">
@@ -310,7 +313,7 @@ function renderIncidentTimeline(incident) {
     <div class="subsection-title">处理时间线</div>
     ${timeline.length ? `<div class="agent-timeline">${timeline.map((event) => `<div class="timeline-entry">
       <div class="timeline-marker"></div>
-      <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(event.event_type || event.status || "事件更新")}</strong><p>${escapeHtml(event.summary || "无摘要")}</p></div>
+      <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(event.event_type || event.status || "事件更新")}${event.repeat_count > 1 ? ` × ${escapeHtml(event.repeat_count)}` : ""}</strong><p>${escapeHtml(event.summary || "无摘要")}${event.last_occurred_at ? `；最近一次 ${escapeHtml(formatTime(event.last_occurred_at))}` : ""}</p></div>
     </div>`).join("")}</div>` : `<div class="empty-inline">点击事件后加载 Collector 时间线；本地文件模式只显示当前事件内容。</div>`}
   </section>`;
 }

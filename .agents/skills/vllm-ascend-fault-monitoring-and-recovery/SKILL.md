@@ -22,9 +22,9 @@ description: 为已验收的部署的模型服务初始化故障监控，持续�
 3. 按清单配置 deployment_mode、进程、容器或裸机进程、NPU、readiness、日志和业务探针；
 4. 登记 Pi Fault Events 路由并确认 `/health` 返回当前 deployment key；启用中央看板时同时登记 Collector 地址；
 5. 复制并启动 systemd 监控单元，确认 `monitor-state.json` 和心跳正常；
-6. 收到事件后读取 incident、部署报告和命令记录，重新复核现场；
+6. 收到事件后读取 incident、部署报告和命令记录，重新复核现场，并按本 Skill 的历史复盘要求检查以前的相似事件；
 7. 选择最小安全恢复范围，执行恢复并完成 readiness、通信、模型身份和真实 completion 验收；
-8. 更新 incident 状态，并通过 `vllm_fault_publish_incident_event` 同步诊断、恢复方案、处理进度和最终验收；服务停止时先停监控，再按逆依赖顺序停止服务。
+8. 更新 incident 状态，并严格按照 `vllm_fault_publish_incident_event` 的字段 schema 同步诊断、恢复方案、处理进度和最终验收；服务停止时先停监控，再按逆依赖顺序停止服务。
 
 需要汇聚多个控制宿主机的状态时，在中央机器启动 Collector 模式：
 

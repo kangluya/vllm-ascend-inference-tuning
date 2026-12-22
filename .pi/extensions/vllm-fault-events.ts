@@ -30,6 +30,48 @@ type FaultEvent = {
 	summary?: Record<string, unknown>;
 };
 
+const diagnosisSchema = Type.Object({
+	summary: Type.String({ description: "面板诊断标题和结论摘要" }),
+	root_cause_category: Type.String({
+		description: "稳定的根因分类；尚未确认时填写 undetermined",
+	}),
+	root_cause: Type.String({ description: "根因或当前最合理的原因说明" }),
+	confidence: Type.Optional(Type.String({ description: "high、medium 或 low" })),
+	evidence: Type.Array(Type.String(), {
+		description: "支持诊断结论的证据描述或事件证据引用",
+	}),
+	uncertainties: Type.Optional(
+		Type.Array(Type.String(), { description: "仍需确认的问题" }),
+	),
+	excluded_hypotheses: Type.Optional(
+		Type.Array(Type.String(), { description: "已经排除的故障假设" }),
+	),
+});
+
+const recoveryStepSchema = Type.Object({
+	step_id: Type.Optional(Type.String()),
+	title: Type.String({ description: "可直接展示的步骤名称" }),
+	status: Type.String({
+		description: "pending、running、completed、failed 或 skipped",
+	}),
+	action: Type.Optional(Type.String()),
+	reason: Type.Optional(Type.String()),
+	observations: Type.Optional(Type.Array(Type.String())),
+	success_criteria: Type.Optional(Type.Array(Type.String())),
+	next_on_failure: Type.Optional(Type.String()),
+});
+
+const recoveryPlanSchema = Type.Object({
+	strategy: Type.String({ description: "恢复策略名称，例如 restart_service" }),
+	requires_user_approval: Type.Boolean({
+		description: "执行该方案前是否需要用户确认",
+	}),
+	current_step_id: Type.Optional(Type.String()),
+	steps: Type.Array(recoveryStepSchema, {
+		description: "结构化恢复步骤；不能使用纯字符串数组",
+	}),
+});
+
 let server: ReturnType<typeof createServer> | undefined;
 let collectorRetryTimer: ReturnType<typeof setInterval> | undefined;
 let currentContext: ExtensionContext | undefined;
@@ -250,7 +292,8 @@ async function handleFaultEvent(
 				customType: "vllm-fault-event",
 				content:
 					"检测到新的 vLLM 故障事件。" +
-					"请读取事件文件、部署清单和相关日志，" +
+					"请读取事件文件、同一部署的历史 incident、部署清单和相关日志，" +
+					"先复盘是否存在相似故障及上次处理结果，" +
 					"按照故障恢复 Skill 完成复核、恢复和验收。" +
 					"事件编号：" +
 					event.incident_id +
@@ -374,7 +417,7 @@ export default function vllmFaultEvents(pi: ExtensionAPI): void {
 		name: "vllm_fault_publish_incident_event",
 		label: "Publish fault incident update",
 		description:
-			"Publish structured Agent diagnosis, recovery-plan, progress, or validation state to the central dashboard collector.",
+			"Publish structured Agent diagnosis, recovery plan, progress, or validation state. Use the exact diagnosis and recovery_plan fields in this tool schema so the dashboard can render them.",
 		parameters: Type.Object({
 			deployment_key: Type.String(),
 			incident_id: Type.String(),
@@ -382,8 +425,8 @@ export default function vllmFaultEvents(pi: ExtensionAPI): void {
 			status: Type.String(),
 			summary: Type.Optional(Type.String()),
 			event_version: Type.Optional(Type.Number()),
-			diagnosis: Type.Optional(Type.Any()),
-			recovery_plan: Type.Optional(Type.Any()),
+			diagnosis: Type.Optional(diagnosisSchema),
+			recovery_plan: Type.Optional(recoveryPlanSchema),
 			recovery: Type.Optional(Type.Any()),
 			validation: Type.Optional(Type.Any()),
 			evidence: Type.Optional(Type.Any()),

@@ -6,7 +6,7 @@ from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from dashboard.collector_store import SQLiteCollectorStore
+from dashboard.collector_store import CollectorValidationError, SQLiteCollectorStore
 from dashboard.dashboard_server import (
     CollectorDashboardRepository,
     DashboardRepository,
@@ -265,10 +265,13 @@ class DashboardRepositoryTests(unittest.TestCase):
                         "diagnosis": {
                             "summary": "服务进程退出",
                             "root_cause_category": "process_crashed",
+                            "root_cause": "服务进程已退出",
                             "confidence": "high",
+                            "evidence": ["process probe: process_not_found"],
                         },
                         "recovery_plan": {
                             "strategy": "restart_service",
+                            "requires_user_approval": True,
                             "steps": [{"title": "重启服务", "status": "pending"}],
                         },
                     }
@@ -324,6 +327,73 @@ class DashboardRepositoryTests(unittest.TestCase):
                 self.assertEqual(recovered["agent_status"], "waiting_for_user")
                 detail = repository.incident("deployment-1", "incident-1")
                 self.assertEqual(len(detail["timeline"]), 1)
+            finally:
+                store.close()
+
+    def test_collector_coalesces_unchanged_monitor_observations(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                base = {
+                    "schema_version": 1,
+                    "source": "monitor",
+                    "actor_id": "control-host-a",
+                    "deployment_key": "deployment-1",
+                    "incident_id": "incident-1",
+                    "event_type": "incident_observed",
+                    "service": "decode-0",
+                    "recovery_group": "decode-group",
+                    "affected_services": ["decode-0"],
+                    "signals": ["process_missing"],
+                    "summary": "监控进程更新故障事件",
+                }
+                first = store.ingest_event(
+                    {
+                        **base,
+                        "event_id": "monitor-event-1",
+                        "occurred_at": "2026-12-21T10:00:00+00:00",
+                    }
+                )
+                repeated = store.ingest_event(
+                    {
+                        **base,
+                        "event_id": "monitor-event-2",
+                        "occurred_at": "2026-12-21T10:01:00+00:00",
+                    }
+                )
+
+                detail = store.incident("deployment-1", "incident-1")
+                self.assertEqual(first["status"], "stored")
+                self.assertEqual(repeated["status"], "coalesced")
+                self.assertEqual(len(detail["timeline"]), 1)
+            finally:
+                store.close()
+
+    def test_collector_rejects_legacy_agent_dashboard_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                with self.assertRaises(CollectorValidationError):
+                    store.ingest_event(
+                        {
+                            "schema_version": 1,
+                            "event_id": "agent-event-legacy",
+                            "source": "pi_agent",
+                            "actor_id": "pi-session-1",
+                            "deployment_key": "deployment-1",
+                            "incident_id": "incident-1",
+                            "event_type": "diagnosis_completed",
+                            "status": "waiting_for_user",
+                            "occurred_at": "2026-12-21T10:01:00+00:00",
+                            "diagnosis": {
+                                "conclusion": "服务进程退出",
+                                "evidence_refs": ["evidence-1", "evidence-2"],
+                            },
+                            "recovery_plan": {
+                                "steps": ["重启服务", "观察 readiness"],
+                            },
+                        }
+                    )
             finally:
                 store.close()
 

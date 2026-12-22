@@ -66,6 +66,13 @@ Collector 提供 `POST /api/v1/monitor/snapshots` 和 `POST /api/v1/incidents/ev
 最终恢复时调用 `vllm_fault_publish_incident_event`，把结构化诊断和恢复步骤同步到看板。
 Collector 暂时不可达时，Pi Extension 将事件保存在 `.pi/fault-dashboard-outbox/` 并每 10 秒重试。
 
+Agent 上报 `diagnosis` 时必须使用 `summary`、`root_cause_category`、`root_cause`、`evidence`，
+按需补充 `confidence`、`uncertainties` 和 `excluded_hypotheses`；上报 `recovery_plan` 时必须使用
+`strategy`、`requires_user_approval` 和对象数组 `steps`，每个步骤至少包含 `title` 和 `status`。
+不能用只包含 `conclusion`、`evidence_refs` 的自由对象或字符串步骤数组代替正式字段。Collector 和前端只接受 Pi 工具 schema 定义的新字段；字段不完整的事件会被拒绝。
+
+监控进程每轮仍通过状态快照刷新故障的最新观测时间和探针结果；同一 incident 的服务、恢复组、受影响服务和 signals 未变化时，不重复追加 `incident_observed` 时间线。只有故障事实变化、观察到恢复，或 Agent 状态、诊断、方案和验收发生变化时才新增时间线事件。
+
 ### 1.4 Pi Extension 的单会话监听限制
 
 当前 `.pi/extensions/vllm-fault-events.ts` 在每个 Pi 会话中尝试监听固定的 `0.0.0.0:8765`。第一个成功监听的 Pi 会话拥有该端口；后续 Pi 会话由于端口已占用会进入非监听模式，不能接收故障事件。扩展的 `routes` 路由表和 `currentContext` 也只存在于当前 Pi 进程内存中，不能跨会话共享。
@@ -250,13 +257,14 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 收到 Pi Extension 通知后：
 
 1. 通过 control_host 的 SSH 读取 events/incident-<incident_id>.json；
-2. 读取 monitor-manifest.json、deployment_report.json 和 commands.log；
-3. 通过 SSH 重新检查服务、deployment_mode、容器或进程、端口、NPU、日志和通信；
-4. 判断故障类型和影响范围；
-5. 选择恢复动作；
-6. 通过 SSH 按 deployment_mode 执行恢复；
-7. 通过 readiness、通信、模型身份和真实 completion 验收；
-8. 更新同一个 incident 文件的 diagnosis、recovery、validation 和 status。
+2. 读取同一 `deployment_key` 下历史 `events/incident-*.json`，按第 4.1 节复盘相似故障及上次处理结果；
+3. 读取 monitor-manifest.json、deployment_report.json 和 commands.log；
+4. 通过 SSH 重新检查服务、deployment_mode、容器或进程、端口、NPU、日志和通信；
+5. 判断故障类型和影响范围；
+6. 选择恢复动作；
+7. 通过 SSH 按 deployment_mode 执行恢复；
+8. 通过 readiness、通信、模型身份和真实 completion 验收；
+9. 更新同一个 incident 文件的 diagnosis、recovery、validation 和 status。
 
 事件状态：
 
@@ -283,6 +291,33 @@ detected / failed / waiting_for_user
 - 完成验收后将 `status` 改为 `recovered`、`recovered_degraded`、`failed` 或 `waiting_for_user`。仍需用户处理的事项写入 `diagnosis`；`failed` 和 `waiting_for_user` 表示故障尚未解决，同组同类事件继续追加证据。监控进程在基础探针连续 3 个完整巡检轮次健康，且相关业务探针至少成功确认一次、真实 `business_failed` 已解除阻塞时，可以将 `detected`、`failed` 或 `waiting_for_user` 自动改为 `recovered_observed`；该状态只表示监控观察到恢复，不替代 Agent 的完整验收。状态为 `recovered`、`recovered_degraded` 或 `recovered_observed` 后，该类故障再次出现时会新建事件。
 
 `recovered_observed` 是监控进程观察到服务已经恢复后的自动状态，不代表 Agent 已完成 readiness、通信、模型身份和真实 completion 的完整验收。基础探针连续 3 个完整巡检轮次健康，且历史事件中的真实 `business_failed` 已由相关业务探针至少成功确认一次后，，监控进程才可以将 `detected`、`failed` 或 `waiting_for_user` 自动改为 `recovered_observed`，从而释放对应 `recovery_group` 的故障合并状态；后续再次出现故障时会创建新的 incident 并重新通知 Agent。业务探针超时或其他 unknown 结果会保留为证据，但不阻塞这条自动恢复路径。监控进程不会覆盖 Agent 正在处理的 `processing` 事件；Agent 如果需要等待用户裁决，应将事件写为 `waiting_for_user`。`recovered` 仍只保留给 Agent 完成完整验收后的最终状态。
+
+### 4.1 历史相似故障复盘
+
+每次收到新的 incident 后，在决定恢复动作前必须复盘历史故障。复盘范围以当前
+`deployment_key` 为边界，优先检查同一 `service` 和 `recovery_group`，再比较故障信号、探针类型、
+节点、部署形态、版本和配置。不能只因为两个事件的 summary 或关键词相同，就认定它们是同一个根因；
+其他 deployment 的事件不能直接作为本次恢复的依据。
+
+Agent 通过 SSH 读取部署目录下的历史 `events/incident-*.json`，排除当前 `incident_id`，至少检查：
+
+- 历史事件的 `signals`、`probe_results`、`evidence`、受影响服务和故障节点；
+- 历史 `diagnosis` 中的 `root_cause_category`、`root_cause`、`evidence` 和不确定项；
+- 历史 `recovery` 或 `recovery_plan` 中实际执行的策略、步骤、失败情况和尝试次数；
+- 历史 `validation`、最终状态以及恢复后是否再次出现同类故障。
+
+复盘后按以下规则处理：
+
+1. 找到高度相似事件时，先列出历史 incident ID、相似依据、上次实际恢复动作和验收结果；
+2. 只有当前拓扑、节点、镜像/版本、启动命令、设备分配和故障证据仍满足历史方案前提时，才可以把历史方案作为候选恢复策略；
+3. 历史方案不能替代当前现场复核，不能直接复制上次命令，也不能跳过当前的 readiness、通信、模型身份和真实 completion 验收；
+4. 历史方案曾经失败、导致降级、需要用户确认，或当前前提发生变化时，必须重新判断并说明不能直接复用的原因；
+5. 没有找到可比的历史事件时，直接按当前证据独立诊断，不需要额外写入“未发现相似事件”的占位内容。
+
+如果找到并参考了相似事件，将复盘结果写入当前事件新格式 `diagnosis.evidence`，至少包含历史
+incident ID、相似依据、上次处理结果和本次是否复用。`diagnosis.evidence` 是当前 incident
+事件中 `diagnosis` 对象的字段，不是新的文件。历史 incident 只读，不能为了匹配本次故障而修改
+历史诊断、恢复记录或验收结果。
 
 ## 5. 故障类型和默认策略
 

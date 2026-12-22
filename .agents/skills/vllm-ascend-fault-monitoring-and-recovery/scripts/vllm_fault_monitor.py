@@ -758,13 +758,29 @@ class DashboardPublisher:
         published_status = (
             status if status in {"detected", "recovered_observed"} else None
         )
+        event_type = (
+            "recovered_observed"
+            if status == "recovered_observed"
+            else "incident_observed"
+        )
+        # updated_at changes on every repeated observation. Keep it out of the
+        # identity so an unchanged fault does not create an endless timeline.
         digest = hashlib.sha256(
             json.dumps(
                 {
                     "incident_id": incident_id,
-                    "occurred_at": occurred_at,
-                    "status": status,
-                    "signals": incident.get("signals", []),
+                    "event_type": event_type,
+                    "service": incident.get("service"),
+                    "node": incident.get("node"),
+                    "recovery_group": incident.get("recovery_group"),
+                    "affected_services": sorted(
+                        str(item)
+                        for item in incident.get("affected_services", [])
+                    ),
+                    "signals": sorted(
+                        str(item) for item in incident.get("signals", [])
+                    ),
+                    "auto_recovery": incident.get("auto_recovery"),
                 },
                 ensure_ascii=False,
                 sort_keys=True,
@@ -777,11 +793,7 @@ class DashboardPublisher:
             "actor_id": self.monitor_id,
             "deployment_key": incident.get("deployment_key"),
             "incident_id": incident_id,
-            "event_type": (
-                "recovered_observed"
-                if status == "recovered_observed"
-                else "incident_observed"
-            ),
+            "event_type": event_type,
             "status": published_status,
             "occurred_at": occurred_at,
             "service": incident.get("service"),

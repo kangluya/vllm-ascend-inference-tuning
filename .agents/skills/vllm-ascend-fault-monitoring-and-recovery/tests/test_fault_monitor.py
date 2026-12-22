@@ -428,6 +428,43 @@ class FaultMonitorTests(unittest.TestCase):
             self.assertEqual(envelope["kind"], "snapshot")
             self.assertEqual(envelope["payload"]["sequence"], 3)
 
+    def test_repeated_incident_observation_reuses_outbox_event(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest_path = root / "monitor-manifest.json"
+            atomic_write_json(
+                manifest_path,
+                {
+                    "deployment_key": "deployment-1",
+                    "deployment_dir": str(root),
+                    "dashboard_publish": {"endpoint": "http://127.0.0.1:8787"},
+                    "services": [],
+                },
+            )
+            publisher = Monitor(manifest_path).dashboard_publisher
+            incident = {
+                "incident_id": "incident-1",
+                "deployment_key": "deployment-1",
+                "status": "waiting_for_user",
+                "service": "decode-0",
+                "recovery_group": "decode-group",
+                "affected_services": ["decode-0"],
+                "signals": ["process_missing"],
+                "updated_at": "2026-12-21T10:00:00+00:00",
+            }
+
+            publisher.enqueue_incident(incident)
+            incident["updated_at"] = "2026-12-21T10:30:00+00:00"
+            publisher.enqueue_incident(incident)
+
+            event_paths = list((root / "dashboard-outbox").glob("incident-*.json"))
+            self.assertEqual(len(event_paths), 1)
+            envelope = read_json(event_paths[0], {})
+            self.assertEqual(
+                envelope["payload"]["occurred_at"],
+                "2026-12-21T10:30:00+00:00",
+            )
+
     def test_probe_round_writes_start_and_completion_heartbeat(self) -> None:
         service = {
             "service_id": "decode-0",
