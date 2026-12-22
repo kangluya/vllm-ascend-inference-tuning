@@ -517,6 +517,8 @@ class CollectorDashboardRepository:
     def _snapshot(self, value: Mapping[str, Any]) -> dict[str, Any]:
         snapshot = dict(value)
         deployment_key = _text(snapshot.get("deployment_key"), "unknown")
+        collection = self.store.collection_target(deployment_key) or {}
+        collection_unreachable = collection.get("status") == "unreachable"
         incidents = self.store.incidents(deployment_key)
         for incident in incidents:
             incident["panel_status"] = _incident_status(incident)
@@ -525,7 +527,7 @@ class CollectorDashboardRepository:
             for incident in incidents
             if _text(incident.get("status")) not in RESOLVED_STATES
         ]
-        monitor_stale = self._monitor_stale(snapshot)
+        monitor_stale = self._monitor_stale(snapshot) or collection_unreachable
         services = self._services(snapshot, incidents, monitor_stale)
         fault_incidents = [
             item for item in active_incidents if item.get("panel_status") == "fault"
@@ -571,6 +573,16 @@ class CollectorDashboardRepository:
             "monitor_updated_at": monitor.get("updated_at") or snapshot.get("observed_at"),
             "heartbeat_age_seconds": _age_seconds(snapshot.get("_received_at")),
             "monitor_stale": monitor_stale,
+            "collection": collection,
+            "collection_status": collection.get("status") or "push",
+            "collection_target_id": collection.get("target_id"),
+            "collection_host": collection.get("host"),
+            "collection_last_attempt_at": collection.get("last_attempt_at"),
+            "collection_last_success_at": collection.get("last_success_at"),
+            "collection_consecutive_failures": collection.get(
+                "consecutive_failures", 0
+            ),
+            "collection_last_error": collection.get("last_error"),
             "heartbeat_count": monitor.get("heartbeat_count"),
             "probe_round": probe_round,
             "services": services,
@@ -592,7 +604,27 @@ class CollectorDashboardRepository:
         }
 
     def snapshots(self) -> list[dict[str, Any]]:
-        return [self._snapshot(item) for item in self.store.snapshots()]
+        values = self.store.snapshots()
+        known = {_text(item.get("deployment_key")) for item in values}
+        for collection in self.store.collection_targets():
+            deployment_key = _text(collection.get("deployment_key"))
+            if deployment_key in known:
+                continue
+            values.append(
+                {
+                    "deployment_key": deployment_key,
+                    "monitor_id": collection.get("target_id"),
+                    "collection_transport": "ssh_pull",
+                    "manifest": {},
+                    "monitor": {},
+                    "services": [],
+                    "incidents": [],
+                    "_received_at": collection.get("last_success_at"),
+                }
+            )
+        snapshots = [self._snapshot(item) for item in values]
+        snapshots.sort(key=lambda item: _text(item.get("deployment_key")))
+        return snapshots
 
     def dashboard(self) -> dict[str, Any]:
         deployments = self.snapshots()
@@ -627,6 +659,11 @@ class CollectorDashboardRepository:
                 ),
                 "attention_count": sum(
                     1 for item in deployments if item.get("status") == "attention"
+                ),
+                "collection_unreachable_count": sum(
+                    1
+                    for item in deployments
+                    if item.get("collection_status") == "unreachable"
                 ),
                 "active_incident_count": sum(
                     len(item.get("active_incidents", [])) for item in deployments

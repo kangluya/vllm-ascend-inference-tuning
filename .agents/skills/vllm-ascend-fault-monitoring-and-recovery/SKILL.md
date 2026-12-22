@@ -29,12 +29,20 @@ description: 为已验收的部署的模型服务初始化故障监控，持续�
 需要汇聚多个控制宿主机的状态时，在中央机器启动 Collector 模式：
 
 ~~~bash
+python3 dashboard/ssh_pull_collector.py \
+  --config /etc/boom-dashboard/ssh-pull-config.json \
+  --database ./dashboard-data/collector.db
+
 python3 dashboard/dashboard_server.py --source collector --database ./dashboard-data/collector.db --bind 0.0.0.0 --port 8787
 ~~~
 
-监控进程通过 `dashboard_publish` 异步上报脱敏状态和事件；Collector 不可达时继续本地监控，
-并使用 `dashboard-outbox/` 重试。本地离线排查可使用 `--source files --root <path>`。
-面板不执行探测、不执行恢复，也不采集真实业务吞吐、请求量或网关指标。
+中央服务器每 30 秒按独立配置主动 SSH 到各控制宿主机，调用监控脚本的只读
+`--export-dashboard` 导出并写入 Collector SQLite，不使用 `root` 的 `~/.ssh/config`，也不要求
+被监控机器能够连接中央服务器。Pi 可以连接中央服务器，因此收到新 incident 后立即把故障事件
+转发给 Collector，后续诊断、恢复方案和验收状态继续由 Pi 直接上报；网页每 10 秒只读取中央
+SQLite。SSH 失败只标记采集链路不可达并保留上次数据，不直接判定模型服务故障。
+本地离线排查可使用 `--source files --root <path>`。面板不执行探测、不执行恢复，也不采集真实
+业务吞吐、请求量或网关指标。
 
 详细字段契约、探测规则、事件状态、恢复策略和会话恢复流程见 [故障监控与恢复](references/fault-monitoring-and-recovery.md)。
 
@@ -43,9 +51,12 @@ python3 dashboard/dashboard_server.py --source collector --database ./dashboard-
 - `scripts/vllm_fault_monitor.py`：常驻探测进程，只探测和上报，不执行服务恢复；
 - `dashboard/dashboard_server.py`：中央 Collector 和只读面板后端，接收多集群状态并提供网页/API；
 - `dashboard/collector_store.py`：SQLite 快照、事件当前状态和事件时间线存储；
+- `dashboard/ssh_pull_collector.py`：中央 SSH 定时拉取进程，使用程序独立配置读取远程脱敏快照；
+- `dashboard/ssh-pull-config.example.json`：中央 SSH 拉取配置示例；
 - `dashboard/web/`：面板静态页面，展示部署、服务、探针和故障事件；
 - `references/fault-monitoring-and-recovery.md`：监控清单、systemd、事件处理和恢复规则；
 - `tests/test_fault_monitor.py`：探测、事件状态、证据追加和依赖抑制测试；
+- `tests/test_ssh_pull_collector.py`：SSH 命令隔离、定时拉取和采集链路状态测试；
 - `.pi/extensions/vllm-fault-events.ts`：Pi 会话侧的事件接收和 Agent 唤醒扩展，不属于本 skill 的脚本目录。
 
 ## 与多机部署 Skill 的交接

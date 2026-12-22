@@ -1,5 +1,8 @@
+import io
+import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -16,6 +19,7 @@ from scripts.vllm_fault_monitor import (
     _find_open_incident,
     _service_probe,
     _signals,
+    main as monitor_main,
 )
 
 
@@ -365,6 +369,42 @@ class FaultProbeTests(unittest.TestCase):
 
 
 class FaultMonitorTests(unittest.TestCase):
+    def test_dashboard_export_prints_snapshot_without_starting_monitor(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest_path = root / "monitor-manifest.json"
+            atomic_write_json(
+                manifest_path,
+                {
+                    "deployment_key": "deployment-1",
+                    "deployment_dir": str(root),
+                    "services": [],
+                },
+            )
+            atomic_write_json(
+                root / "monitor-state.json",
+                {
+                    "status": "running",
+                    "heartbeat_count": 3,
+                    "updated_at": "2026-12-22T10:00:00+00:00",
+                },
+            )
+            output = io.StringIO()
+            with patch(
+                "sys.argv",
+                [
+                    "vllm_fault_monitor.py",
+                    "--manifest",
+                    str(manifest_path),
+                    "--export-dashboard",
+                ],
+            ), redirect_stdout(output):
+                self.assertEqual(monitor_main(), 0)
+
+            snapshot = json.loads(output.getvalue())
+            self.assertEqual(snapshot["deployment_key"], "deployment-1")
+            self.assertEqual(snapshot["monitor"]["heartbeat_count"], 3)
+
     def test_dashboard_snapshot_is_sanitized_and_persisted_to_outbox(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

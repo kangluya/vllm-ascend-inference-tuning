@@ -1,0 +1,171 @@
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+from dashboard.collector_store import SQLiteCollectorStore
+from dashboard.dashboard_server import CollectorDashboardRepository
+from dashboard.ssh_pull_collector import SSHPullCollector, load_configuration
+
+
+class SSHPullCollectorTests(unittest.TestCase):
+    def _configuration(self, root: Path):
+        identity = root / "cluster-a.key"
+        known_hosts = root / "known_hosts"
+        identity.write_text("test-key", encoding="utf-8")
+        known_hosts.write_text("cluster-a test-host-key", encoding="utf-8")
+        config = root / "ssh-pull-config.json"
+        config.write_text(
+            json.dumps(
+                {
+                    "poll_interval_seconds": 30,
+                    "ssh_timeout_seconds": 15,
+                    "max_parallel_targets": 2,
+                    "targets": [
+                        {
+                            "target_id": "cluster-a-control",
+                            "host": "10.10.1.20",
+                            "port": 2222,
+                            "username": "boom-reader",
+                            "identity_file": str(identity),
+                            "known_hosts_file": str(known_hosts),
+                            "deployments": [
+                                {
+                                    "deployment_key": "deployment-1",
+                                    "manifest_path": "/data/boom/deployment/deployment-1/monitor-manifest.json",
+                                }
+                            ],
+                        }
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return load_configuration(config)
+
+    @staticmethod
+    def _snapshot():
+        now = datetime.now(timezone.utc).isoformat()
+        return {
+            "schema_version": 1,
+            "deployment_key": "deployment-1",
+            "monitor_id": "cluster-a-control",
+            "sequence": 7,
+            "observed_at": now,
+            "monitor": {
+                "status": "running",
+                "heartbeat_count": 7,
+                "updated_at": now,
+            },
+            "manifest": {"probe_interval_seconds": 30},
+            "services": [
+                {
+                    "service_id": "decode-0",
+                    "config": {"service_id": "decode-0", "host": "node-a"},
+                    "signals": [],
+                    "inconclusive_probes": [],
+                    "observation": {"process_present": True},
+                    "probe_results": {},
+                }
+            ],
+            "incidents": [],
+        }
+
+    def test_poll_uses_program_managed_ssh_options_and_ingests_snapshot(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+            commands = []
+
+            def runner(command, timeout):
+                commands.append((list(command), timeout))
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps(self._snapshot()), ""
+                )
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (1, 1))
+
+                command, timeout = commands[0]
+                self.assertEqual(command[0:3], ["ssh", "-F", os.devnull])
+                self.assertIn("BatchMode=yes", command)
+                self.assertIn("StrictHostKeyChecking=yes", command)
+                self.assertIn("10.10.1.20", command[-2])
+                self.assertIn("--export-dashboard", command[-1])
+                self.assertEqual(timeout, 20)
+
+                snapshots = store.snapshots()
+                self.assertEqual(snapshots[0]["deployment_key"], "deployment-1")
+                self.assertEqual(snapshots[0]["collection_transport"], "ssh_pull")
+                collection = store.collection_target("deployment-1")
+                self.assertEqual(collection["status"], "ok")
+                self.assertEqual(collection["consecutive_failures"], 0)
+            finally:
+                store.close()
+
+    def test_failed_poll_keeps_last_snapshot_and_marks_collection_unreachable(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+            results = [
+                subprocess.CompletedProcess([], 0, json.dumps(self._snapshot()), ""),
+                subprocess.CompletedProcess([], 255, "", "connection timed out"),
+            ]
+
+            def runner(_command, _timeout):
+                return results.pop(0)
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (0, 1))
+
+                self.assertEqual(len(store.snapshots()), 1)
+                collection = store.collection_target("deployment-1")
+                self.assertEqual(collection["status"], "unreachable")
+                self.assertEqual(collection["consecutive_failures"], 1)
+                deployment = CollectorDashboardRepository(store).dashboard()[
+                    "deployments"
+                ][0]
+                self.assertEqual(deployment["status"], "attention")
+                self.assertEqual(deployment["collection_status"], "unreachable")
+                self.assertTrue(deployment["monitor_stale"])
+            finally:
+                store.close()
+
+    def test_first_failed_poll_is_visible_as_unreachable_target(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+
+            def runner(_command, _timeout):
+                return subprocess.CompletedProcess([], 255, "", "connection refused")
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (0, 1))
+
+                dashboard = CollectorDashboardRepository(store).dashboard()
+                self.assertEqual(dashboard["summary"]["deployment_count"], 1)
+                self.assertEqual(
+                    dashboard["summary"]["collection_unreachable_count"], 1
+                )
+                deployment = dashboard["deployments"][0]
+                self.assertEqual(deployment["deployment_key"], "deployment-1")
+                self.assertEqual(deployment["status"], "attention")
+                self.assertEqual(deployment["collection_status"], "unreachable")
+                self.assertEqual(deployment["collection_consecutive_failures"], 1)
+                self.assertIn("connection refused", deployment["collection_last_error"])
+            finally:
+                store.close()
+
+
+if __name__ == "__main__":
+    unittest.main()

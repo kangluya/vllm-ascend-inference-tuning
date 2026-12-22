@@ -26,22 +26,29 @@
 存在多个能够独立停止、重建和验收的模型服务部署时，对每个模型服务部署分别执行以下步骤。每个模型服务部署使用独立的 `deployment_key`、部署目录、monitor-manifest.json 和 systemd 单元；同一模型服务部署内部必须共同恢复的 Master/Worker 或 Prefill/Decode/Proxy/Mooncake 作为服务组件继续放在同一份清单的 `services` 数组中。多个模型服务部署可以运行在同一台控制宿主机并共享监控脚本和 Pi 通知地址，但 monitor-state.json、events、deployment_report.json 和 commands.log 必须按 deployment_key 隔离。
 
 1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的 deployment_mode、节点、容器或裸机进程、recovery_group、基于实机进程身份生成的必填进程检查命令、readiness、NPU 和可选日志/业务探针命令；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
-2. 调用 Pi Extension 的 vllm_fault_register_deployment 注册 deployment_key 到当前 Pi 会话；启用中央看板时同时传入 Collector 基础地址 `collector_endpoint`。从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
+2. 调用 Pi Extension 的 vllm_fault_register_deployment 注册 deployment_key 到当前 Pi 会话；启用中央看板时同时传入 Pi 可访问的 Collector 基础地址 `collector_endpoint`，用于快速转发新故障以及上报 Agent 诊断、恢复和验收状态。从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
 3. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；监控单元只管理监控进程，不代表被监控的裸机服务必须由 systemd 管理；
 4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
-5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件；配置 `dashboard_publish` 时，每轮完整巡检后还会异步向中央 Collector 上报脱敏状态快照，并在事件变化时上报事件状态。Collector 不可达不会阻塞探针，未发送数据保存在部署目录的 `dashboard-outbox/` 中等待重试。
+5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。中央看板采用 SSH 拉取时，不在远程清单中配置 `dashboard_publish.endpoint`；中央 SSH Pull Collector 每 30 秒调用监控脚本的 `--export-dashboard` 只读导出，获取心跳、探针和 incident 当前状态。Pi 收到新 incident 后立即向 Collector 转发 `incident_detected`，不等待下一轮 SSH 拉取。
 
 ### 1.5 中央故障监测面板
 
-面板是可选的观察入口，不改变监控进程和 Agent 的职责边界。默认使用中央 Collector 模式：
-远程监控进程上报心跳、结构化探针结果和事件；Pi/Agent 上报诊断、恢复方案、处理进度和
-最终验收结果；网页只读取 Collector 的 SQLite 数据。面板不执行 SSH、探测、重启或其他
-恢复动作，也不采集真实业务吞吐、请求量、token 计量或网关指标。
+面板是可选的观察入口，不改变监控进程和 Agent 的职责边界。中央服务器运行独立的 SSH Pull
+Collector，每 30 秒主动连接各控制宿主机并读取脱敏快照；Pi/Agent 通过 HTTP 立即转发新故障并
+上报诊断、恢复方案、处理进度和最终验收结果；网页每 10 秒只读取 Collector 的 SQLite 数据。
+面板和 SSH Pull Collector 都不执行探测、重启或其他恢复动作，也不采集真实业务吞吐、请求量、
+token 计量或网关指标。
 
-实验阶段可以在 Pi 所在电脑上启动 Collector：
+在中央服务器准备程序独立的 SSH 拉取配置。配置显式保存目标主机、端口、用户名、私钥路径、
+`known_hosts` 路径和各 deployment 的清单路径；不读取或修改 `root` 的 `~/.ssh/config`，不在 JSON
+中保存密码或私钥内容。示例见 `dashboard/ssh-pull-config.example.json`。启动顺序：
 
 ~~~bash
 export BOOM_DASHBOARD_TOKEN='<shared-ingest-token>'
+python3 dashboard/ssh_pull_collector.py \
+  --config /etc/boom-dashboard/ssh-pull-config.json \
+  --database ./dashboard-data/collector.db
+
 python3 dashboard/dashboard_server.py \
   --source collector \
   --database ./dashboard-data/collector.db \
@@ -49,10 +56,14 @@ python3 dashboard/dashboard_server.py \
   --port 8787
 ~~~
 
-远程监控清单中的 `dashboard_publish.endpoint` 填写监控宿主机可访问的 Collector 基础地址，
-例如 `http://192.168.1.100:8787`。同一个 `BOOM_DASHBOARD_TOKEN` 通过监控 systemd 环境和
-Pi 进程环境提供，不写入清单。正式对外提供看板时，必须在 Collector 前增加 HTTPS、认证
-和访问控制，不得把无认证的标准库 HTTP 服务直接暴露到公网。
+Pi 登记 deployment 时的 `collector_endpoint` 填写 Pi 可访问的中央 Collector 基础地址。
+`BOOM_DASHBOARD_TOKEN` 只需要提供给中央 Collector 和 Pi 进程；被监控机器不向中央服务器发起
+面板连接，因此不需要该 Token。正式对外提供看板时，必须在 Collector 前增加 HTTPS、认证和访问
+控制，不得把无认证的标准库 HTTP 服务直接暴露到公网。
+
+SSH Pull Collector 对不同控制宿主机并发拉取，但同一轮内每个目标只执行一组顺序任务，不重叠启动
+下一轮；单次 SSH 默认 15 秒超时。拉取失败时保留上一次快照，在面板标记“采集不可达”、最近成功
+时间和连续失败次数，不生成模型服务 incident。恢复连接后的下一轮自动清除采集异常。
 
 本地文件读取模式继续作为兼容和离线排查入口：
 
@@ -126,11 +137,6 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
   "agent_notify": {
     "transport": "http",
     "endpoint": "http://<pi-host-ip>:8765/v1/fault-events"
-  },
-  "dashboard_publish": {
-    "endpoint": "http://<collector-host-ip>:8787",
-    "token_env": "BOOM_DASHBOARD_TOKEN",
-    "timeout_seconds": 5
   },
   "probe_timeout_seconds": 20,
   "probe_interval_seconds": 30,
@@ -226,7 +232,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - deployment_dir：控制宿主机上当前模型服务部署的独立目录。未指定时默认使用 `/data/boom/deployment/<deployment_key>`；用户指定其他目录时使用用户指定的绝对路径。多个可独立恢复的模型服务部署不得共用该目录，避免 monitor-state.json 和 events 相互覆盖；
 - control_host.ssh_target：Agent 从 Pi 容器通过 SSH 读取事件和部署资料时使用的目标；
 - agent_notify.endpoint：监控进程向 Pi Extension 上报事件的 HTTP 地址，必须是监控进程可送达的地址。Pi Extension 在拥有监听器的 Pi 会话期间固定监听 `0.0.0.0:8765`；清单默认使用控制宿主机可达的 Pi 所在机器实际 IP，例如 `http://192.168.1.100:8765/v1/fault-events`，不得把监听地址 `0.0.0.0` 写入 endpoint。直连不可达时，才使用 Pi 主动建立的 SSH 反向隧道，并把 endpoint 配置为控制宿主机上的隧道落点。后续 Pi 会话不能复用同一监听端口，必须切换端口所有权并重新登记路由后才能接管。通知接口无认证，只适用于受控网络，不得暴露到公网或其他不受信任网络；
-- `dashboard_publish.endpoint`：可选的中央 Collector 基础地址，不包含具体 API 路径。监控进程每轮完整巡检后向 `<endpoint>/api/v1/monitor/snapshots` 上报脱敏快照，并在事件变化时向 `<endpoint>/api/v1/incidents/events` 上报事件；未配置时不启用中央上报，本地监控和 Pi 通知保持不变；
+- `dashboard_publish.endpoint`：仅供允许被监控机器主动连接 Collector 的 HTTP 推送模式使用。中央 SSH 拉取模式不配置该字段，由中央服务器的 `ssh-pull-config.json` 管理连接；
 - `dashboard_publish.token_env`：保存 Collector Bearer Token 的环境变量名，默认 `BOOM_DASHBOARD_TOKEN`。清单只记录环境变量名，不能记录 Token 值；
 - `dashboard_publish.timeout_seconds`：单次中央上报的网络等待时间，默认 5 秒。上报在独立线程执行，失败数据保存在 `deployment_dir/dashboard-outbox/`，不能阻塞探针循环；
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；

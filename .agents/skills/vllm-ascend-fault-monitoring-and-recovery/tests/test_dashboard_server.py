@@ -369,6 +369,50 @@ class DashboardRepositoryTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_older_monitor_snapshot_only_fills_missing_incident_facts(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_event(
+                    {
+                        "event_id": "relay-event-1",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "incident_detected",
+                        "status": "detected",
+                        "occurred_at": "2026-12-22T10:00:05+00:00",
+                        "service": "decode-0",
+                        "signals": ["process_missing"],
+                    }
+                )
+                store.ingest_snapshot(
+                    {
+                        "deployment_key": "deployment-1",
+                        "sequence": 1,
+                        "observed_at": "2026-12-22T10:00:00+00:00",
+                        "services": [],
+                        "incidents": [
+                            {
+                                "incident_id": "incident-1",
+                                "status": "detected",
+                                "updated_at": "2026-12-22T10:00:00+00:00",
+                                "service": "decode-0",
+                                "recovery_group": "decode-group",
+                                "affected_services": ["decode-0"],
+                                "signals": ["process_missing"],
+                            }
+                        ],
+                    }
+                )
+
+                incident = store.incident("deployment-1", "incident-1")
+                self.assertEqual(incident["recovery_group"], "decode-group")
+                self.assertEqual(incident["affected_services"], ["decode-0"])
+                self.assertEqual(incident["updated_at"], "2026-12-22T10:00:05+00:00")
+            finally:
+                store.close()
+
     def test_collector_rejects_legacy_agent_dashboard_fields(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteCollectorStore(Path(directory) / "collector.db")

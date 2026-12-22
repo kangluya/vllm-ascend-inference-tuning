@@ -5,7 +5,7 @@ import {
 	type ServerResponse,
 } from "node:http";
 import { request as httpsRequest } from "node:https";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdir, readFile, readdir, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
@@ -151,6 +151,37 @@ async function queueCollectorEvent(
 	} catch {
 		return { delivered: false, path };
 	}
+}
+
+async function relayDetectedIncident(
+	route: Route,
+	event: FaultEvent,
+): Promise<void> {
+	if (!route.collectorEndpoint) return;
+	const eventId =
+		"relay-" +
+		createHash("sha256")
+			.update(event.deployment_key + ":" + event.incident_id)
+			.digest("hex")
+			.slice(0, 40);
+	const summary = event.summary || {};
+	const payload: Record<string, unknown> = {
+		schema_version: 1,
+		event_id: eventId,
+		source: "monitor",
+		actor_id: route.sessionId,
+		transport: "pi_relay",
+		deployment_key: event.deployment_key,
+		incident_id: event.incident_id,
+		event_type: "incident_detected",
+		status: "detected",
+		occurred_at: new Date().toISOString(),
+		summary: "Pi 已转发监控进程检测到的新故障事件",
+		...(typeof summary.service === "string" ? { service: summary.service } : {}),
+		...(typeof summary.node === "string" ? { node: summary.node } : {}),
+		...(Array.isArray(summary.signals) ? { signals: summary.signals } : {}),
+	};
+	await queueCollectorEvent(route.collectorEndpoint, payload);
 }
 
 async function flushCollectorOutbox(): Promise<void> {
@@ -315,6 +346,12 @@ async function handleFaultEvent(
 			},
 		);
 		delivered.add(deliveryKey);
+		void relayDetectedIncident(route, event).catch((error) => {
+			console.error(
+				"[vllm-fault-events] 无法将新故障快速转发到中央 Collector：" +
+					(error instanceof Error ? error.message : String(error)),
+			);
+		});
 		sendJson(response, 202, {
 			accepted: true,
 			status: "queued",

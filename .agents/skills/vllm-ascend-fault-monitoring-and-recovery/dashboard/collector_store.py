@@ -168,7 +168,22 @@ def _merge_incident(
             if value is not None:
                 merged[key] = value
     else:
-        for key in ("diagnosis", "recovery_plan", "recovery", "validation"):
+        for key in (
+            "diagnosis",
+            "recovery_plan",
+            "recovery",
+            "validation",
+            "detected_at",
+            "service",
+            "node",
+            "recovery_group",
+            "affected_services",
+            "signals",
+            "confirmation_count",
+            "first_failed_at",
+            "auto_recovery",
+            "monitor_status",
+        ):
             value = incoming.get(key)
             if value is not None and merged.get(key) is None:
                 merged[key] = value
@@ -223,6 +238,17 @@ class SQLiteCollectorStore:
 
                 CREATE INDEX IF NOT EXISTS idx_incident_events_incident
                     ON incident_events (deployment_key, incident_id, occurred_at);
+
+                CREATE TABLE IF NOT EXISTS collection_targets (
+                    deployment_key TEXT PRIMARY KEY,
+                    target_id TEXT NOT NULL,
+                    host TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    last_attempt_at TEXT NOT NULL,
+                    last_success_at TEXT,
+                    consecutive_failures INTEGER NOT NULL,
+                    last_error TEXT
+                );
                 """
             )
             self._connection.commit()
@@ -230,6 +256,84 @@ class SQLiteCollectorStore:
     def close(self) -> None:
         with self._lock:
             self._connection.close()
+
+    def record_collection_success(
+        self, deployment_key: str, target_id: str, host: str
+    ) -> dict[str, Any]:
+        deployment_key = _identifier(deployment_key, "deployment_key")
+        target_id = _identifier(target_id, "target_id")
+        now = utc_now()
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO collection_targets (
+                    deployment_key, target_id, host, status, last_attempt_at,
+                    last_success_at, consecutive_failures, last_error
+                ) VALUES (?, ?, ?, 'ok', ?, ?, 0, NULL)
+                ON CONFLICT(deployment_key) DO UPDATE SET
+                    target_id = excluded.target_id,
+                    host = excluded.host,
+                    status = 'ok',
+                    last_attempt_at = excluded.last_attempt_at,
+                    last_success_at = excluded.last_success_at,
+                    consecutive_failures = 0,
+                    last_error = NULL
+                """,
+                (deployment_key, target_id, host, now, now),
+            )
+            self._connection.commit()
+        return self.collection_target(deployment_key) or {}
+
+    def record_collection_failure(
+        self, deployment_key: str, target_id: str, host: str, error: str
+    ) -> dict[str, Any]:
+        deployment_key = _identifier(deployment_key, "deployment_key")
+        target_id = _identifier(target_id, "target_id")
+        now = utc_now()
+        message = str(error).strip()[:1000] or "SSH collection failed"
+        with self._lock:
+            self._connection.execute(
+                """
+                INSERT INTO collection_targets (
+                    deployment_key, target_id, host, status, last_attempt_at,
+                    last_success_at, consecutive_failures, last_error
+                ) VALUES (?, ?, ?, 'unreachable', ?, NULL, 1, ?)
+                ON CONFLICT(deployment_key) DO UPDATE SET
+                    target_id = excluded.target_id,
+                    host = excluded.host,
+                    status = 'unreachable',
+                    last_attempt_at = excluded.last_attempt_at,
+                    consecutive_failures = collection_targets.consecutive_failures + 1,
+                    last_error = excluded.last_error
+                """,
+                (deployment_key, target_id, host, now, message),
+            )
+            self._connection.commit()
+        return self.collection_target(deployment_key) or {}
+
+    def collection_target(self, deployment_key: str) -> dict[str, Any] | None:
+        deployment_key = _identifier(deployment_key, "deployment_key")
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT deployment_key, target_id, host, status, last_attempt_at,
+                       last_success_at, consecutive_failures, last_error
+                FROM collection_targets WHERE deployment_key = ?
+                """,
+                (deployment_key,),
+            ).fetchone()
+        return dict(row) if row is not None else None
+
+    def collection_targets(self) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._connection.execute(
+                """
+                SELECT deployment_key, target_id, host, status, last_attempt_at,
+                       last_success_at, consecutive_failures, last_error
+                FROM collection_targets ORDER BY deployment_key
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def _current_incident(
         self, deployment_key: str, incident_id: str

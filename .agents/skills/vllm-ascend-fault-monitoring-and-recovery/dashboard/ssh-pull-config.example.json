@@ -1,0 +1,24 @@
+{
+  "schema_version": 1,
+  "poll_interval_seconds": 30,
+  "ssh_timeout_seconds": 15,
+  "max_parallel_targets": 4,
+  "remote_python": "/usr/bin/python3",
+  "monitor_script_path": "/data/boom/deployment/vllm_fault_monitor.py",
+  "targets": [
+    {
+      "target_id": "cluster-a-control",
+      "host": "10.10.1.20",
+      "port": 22,
+      "username": "boom-monitor-reader",
+      "identity_file": "/etc/boom-dashboard/keys/cluster-a",
+      "known_hosts_file": "/etc/boom-dashboard/known_hosts",
+      "deployments": [
+        {
+          "deployment_key": "model-a",
+          "manifest_path": "/data/boom/deployment/model-a/monitor-manifest.json"
+        }
+      ]
+    }
+  ]
+}

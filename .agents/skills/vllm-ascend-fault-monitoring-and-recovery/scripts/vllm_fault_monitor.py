@@ -1696,6 +1696,11 @@ class Monitor:
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True, type=Path)
+    parser.add_argument(
+        "--export-dashboard",
+        action="store_true",
+        help="print one sanitized dashboard snapshot and exit without probing",
+    )
     return parser.parse_args()
 
 
@@ -1706,6 +1711,9 @@ def main() -> int:
     )
     args = parse_args()
     monitor = Monitor(args.manifest)
+    if args.export_dashboard:
+        print(json.dumps(monitor.dashboard_snapshot(), ensure_ascii=False))
+        return 0
 
     def stop(_signum: int, _frame: Any) -> None:
         monitor.stop_event.set()

@@ -27,6 +27,7 @@ const STATUS_LABELS = {
   pending: "待执行",
   running: "进行中",
   completed: "已完成",
+  unreachable: "采集不可达",
 };
 
 const STATUS_TONES = {
@@ -104,6 +105,17 @@ function serviceCount(deployment) {
   return `${healthy}/${total} 正常${fault ? ` · ${fault} 故障` : ""}${unknown ? ` · ${unknown} 未知` : ""}`;
 }
 
+function collectionSummary(deployment) {
+  if (deployment.collection_status === "unreachable") {
+    const failures = deployment.collection_consecutive_failures || 1;
+    return `SSH 采集不可达 · 连续 ${failures} 次`;
+  }
+  if (deployment.collection_status === "ok") {
+    return `SSH 采集正常 · ${formatTime(deployment.collection_last_success_at)}`;
+  }
+  return "HTTP 推送采集";
+}
+
 function deploymentMatches(deployment) {
   if (state.status !== "all" && deployment.status !== state.status) return false;
   const haystack = [
@@ -139,10 +151,11 @@ function renderDeployments() {
       <td>
         <div class="deployment-name">${escapeHtml(deployment.deployment_key)}</div>
         <div class="deployment-subtitle">${escapeHtml(firstService.role || firstService.host || "未提供角色")}</div>
+        <div class="deployment-subtitle">${escapeHtml(collectionSummary(deployment))}</div>
       </td>
       <td>${statusBadge(deployment.status)}</td>
       <td><span class="table-note">${escapeHtml(serviceCount(deployment))}</span></td>
-      <td><span class="table-note">${escapeHtml(formatAge(deployment.heartbeat_age_seconds))}</span></td>
+      <td><span class="table-note">${escapeHtml(formatAge(deployment.heartbeat_age_seconds))}</span>${deployment.collection_status === "unreachable" ? `<div class="deployment-subtitle">数据已过期</div>` : ""}</td>
       <td>${deployment.active_incidents?.length ? tag(deployment.active_incidents.length, "red") : `<span class="table-note">0</span>`}</td>
     </tr>`;
   }).join("");
@@ -352,7 +365,7 @@ function renderDetail() {
   const selectedService = selectedServiceFor(deployment);
   panel.innerHTML = `<div class="detail-content">
     <div class="detail-top">
-      <div><p class="eyebrow">DEPLOYMENT DETAIL</p><h2>${escapeHtml(deployment.deployment_key)}</h2><div class="detail-meta"><span>目录：${escapeHtml(deployment.deployment_dir)}</span><span>最近心跳：${escapeHtml(formatAge(deployment.heartbeat_age_seconds))}</span><span>巡检次数：${escapeHtml(deployment.heartbeat_count ?? "-")}</span></div></div>
+      <div><p class="eyebrow">DEPLOYMENT DETAIL</p><h2>${escapeHtml(deployment.deployment_key)}</h2><div class="detail-meta"><span>目录：${escapeHtml(deployment.deployment_dir)}</span><span>最近心跳：${escapeHtml(formatAge(deployment.heartbeat_age_seconds))}</span><span>巡检次数：${escapeHtml(deployment.heartbeat_count ?? "-")}</span><span>采集：${escapeHtml(collectionSummary(deployment))}</span></div>${deployment.collection_last_error ? `<div class="deployment-subtitle">最近错误：${escapeHtml(deployment.collection_last_error)}</div>` : ""}</div>
       <div class="detail-actions"><span class="detail-label">当前状态</span>${statusBadge(deployment.status)}</div>
     </div>
     <div class="detail-grid">
