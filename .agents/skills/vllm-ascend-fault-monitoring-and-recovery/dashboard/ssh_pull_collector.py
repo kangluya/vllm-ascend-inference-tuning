@@ -247,7 +247,7 @@ def _monitor_event(
     ).hexdigest()[:40]
     status = str(incident.get("monitor_status") or "")
     event_type = (
-        "recovery_observed" if status == "recovered_observed" else "incident_observed"
+        "recovered_observed" if status == "recovered_observed" else "incident_observed"
     )
     event = {
         "schema_version": 1,

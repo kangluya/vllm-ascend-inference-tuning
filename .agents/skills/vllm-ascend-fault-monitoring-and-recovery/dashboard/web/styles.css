@@ -84,7 +84,7 @@ select {
   border-radius: 8px;
   color: var(--green);
   font-weight: 800;
-  font-size: 12px;
+  font-size: 14px;
   letter-spacing: 0;
 }
 
@@ -97,7 +97,7 @@ select {
 .eyebrow {
   margin: 0 0 3px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 750;
   letter-spacing: 0.12em;
 }
@@ -111,19 +111,19 @@ p {
 
 h1 {
   margin-bottom: 0;
-  font-size: 18px;
+  font-size: 20px;
   line-height: 1.2;
 }
 
 h2 {
   margin-bottom: 0;
-  font-size: 16px;
+  font-size: 18px;
   line-height: 1.25;
 }
 
 h3 {
   margin-bottom: 4px;
-  font-size: 14px;
+  font-size: 16px;
 }
 
 .scope-chip,
@@ -139,7 +139,7 @@ h3 {
   padding: 5px 9px;
   color: var(--blue);
   background: var(--blue-soft);
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .muted,
@@ -151,7 +151,7 @@ h3 {
 }
 
 .muted {
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .icon-button {
@@ -161,7 +161,7 @@ h3 {
   border-radius: 6px;
   background: var(--panel);
   color: var(--text);
-  font-size: 19px;
+  font-size: 21px;
   line-height: 1;
 }
 
@@ -186,7 +186,7 @@ h3 {
   border-radius: 6px;
   background: #151d21;
   color: #bbc7cb;
-  font-size: 12px;
+  font-size: 14px;
   line-height: 1.4;
 }
 
@@ -234,13 +234,13 @@ h3 {
 .kpi-label {
   display: block;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .kpi-card strong {
   display: block;
   margin: 10px 0 5px;
-  font-size: 27px;
+  font-size: 29px;
   line-height: 1;
   font-variant-numeric: tabular-nums;
 }
@@ -248,7 +248,7 @@ h3 {
 .kpi-caption {
   display: block;
   overflow: hidden;
-  font-size: 11px;
+  font-size: 13px;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -269,7 +269,7 @@ h3 {
   top: 8px;
   left: 11px;
   color: var(--muted);
-  font-size: 20px;
+  font-size: 22px;
   line-height: 1;
 }
 
@@ -303,7 +303,7 @@ select:focus {
   align-items: center;
   gap: 8px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .main-grid {
@@ -326,7 +326,7 @@ select:focus {
   padding: 3px 8px;
   color: var(--muted);
   text-align: center;
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .table-scroll {
@@ -336,7 +336,7 @@ select:focus {
 table {
   width: 100%;
   border-collapse: collapse;
-  font-size: 12px;
+  font-size: 14px;
 }
 
 th,
@@ -349,7 +349,7 @@ td {
 
 th {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
   font-weight: 700;
   letter-spacing: 0.08em;
   text-transform: uppercase;
@@ -378,7 +378,7 @@ tbody tr {
 .incident-subtitle {
   margin-top: 3px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .status-line {
@@ -426,7 +426,7 @@ tbody tr {
   padding: 3px 6px;
   color: #c3ced2;
   background: var(--gray-soft);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .tag.red {
@@ -470,7 +470,7 @@ tbody tr {
   justify-content: space-between;
   gap: 10px;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .incident-signals {
@@ -496,14 +496,14 @@ tbody tr {
 
 .detail-top h2 {
   margin-bottom: 6px;
-  font-size: 20px;
+  font-size: 22px;
 }
 
 .detail-meta {
   flex-wrap: wrap;
   gap: 7px 16px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .detail-actions {
@@ -513,7 +513,7 @@ tbody tr {
 .detail-label {
   display: block;
   margin-bottom: 6px;
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .detail-grid {
@@ -526,7 +526,7 @@ tbody tr {
 .subsection-title {
   margin-bottom: 9px;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 750;
   letter-spacing: 0.1em;
   text-transform: uppercase;
@@ -576,7 +576,7 @@ tbody tr {
   padding: 8px 0;
   border-bottom: 1px solid #253036;
   align-items: center;
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .probe-row:last-child {
@@ -651,7 +651,7 @@ tbody tr {
   gap: 4px;
   color: var(--muted);
   text-align: right;
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .incident-detail-grid {
@@ -685,6 +685,11 @@ tbody tr {
   margin-bottom: 12px;
 }
 
+.diagnosis-header > strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .incident-facts {
   display: grid;
   gap: 8px;
@@ -701,13 +706,13 @@ tbody tr {
 .minor-heading,
 .timeline-meta {
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .incident-facts dd {
   margin: 0;
   color: #d8e0e2;
-  font-size: 12px;
+  font-size: 14px;
   line-height: 1.5;
 }
 
@@ -721,13 +726,13 @@ tbody tr {
   margin: 0;
   padding-left: 18px;
   color: #c6d0d3;
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.55;
 }
 
 .empty-inline {
   color: var(--muted);
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.5;
 }
 
@@ -753,7 +758,7 @@ tbody tr {
   border: 1px solid var(--line);
   border-radius: 50%;
   color: var(--muted);
-  font-size: 10px;
+  font-size: 12px;
 }
 
 .plan-step.completed .step-index {
@@ -770,21 +775,21 @@ tbody tr {
 .timeline-entry p {
   margin: 6px 0 0;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 13px;
   line-height: 1.45;
 }
 
 .timeline-context {
   margin-top: 4px;
   color: #c6d0d3;
-  font-size: 10px;
+  font-size: 12px;
   line-height: 1.4;
 }
 
 .step-next {
   margin-top: 8px;
   color: var(--amber);
-  font-size: 11px;
+  font-size: 13px;
 }
 
 .timeline-entry {
@@ -806,7 +811,7 @@ tbody tr {
   padding: 28px 18px;
   color: var(--muted);
   text-align: center;
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .incident-modal {
@@ -854,6 +859,20 @@ tbody tr {
   margin-bottom: 0;
 }
 
+.incident-modal-context {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.incident-modal-signals {
+  margin-top: 5px;
+  color: var(--red);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
 .incident-modal-content {
   padding: 20px;
 }
@@ -878,7 +897,7 @@ tbody tr {
   .main-grid,
   .detail-grid,
   .incident-detail-grid {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .incident-section,

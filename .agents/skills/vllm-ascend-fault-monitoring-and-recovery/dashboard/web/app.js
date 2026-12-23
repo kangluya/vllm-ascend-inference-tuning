@@ -53,6 +53,12 @@ const OUTCOME_LABELS = {
   unknown: "未知",
 };
 
+const EVENT_TYPE_LABELS = {
+  incident_detected: "检测到故障",
+  incident_observed: "更新故障状态",
+  recovered_observed: "观察到服务恢复",
+};
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -91,6 +97,11 @@ function statusBadge(status) {
 
 function tag(value, tone = "") {
   return `<span class="tag ${tone}">${escapeHtml(value)}</span>`;
+}
+
+function eventTypeLabel(event) {
+  const eventType = event?.event_type || event?.status || "事件更新";
+  return EVENT_TYPE_LABELS[eventType] || eventType;
 }
 
 function signalTags(signals, unknown = false) {
@@ -311,6 +322,19 @@ function incidentFor(deployment) {
   return state.incidentDetails[`${deployment.deployment_key}:${current.incident_id}`] || current;
 }
 
+function incidentServiceName(incident) {
+  return incident?.service || incident?.recovery_group || "未命名服务";
+}
+
+function incidentNodeName(deployment, incident) {
+  if (incident?.node) return incident.node;
+  const service = deployment?.services?.find((item) => (
+    item.service_id === incident?.service
+    || (item.incidents || []).some((related) => related.incident_id === incident?.incident_id)
+  ));
+  return service?.config?.host || "";
+}
+
 function listItems(values, emptyText) {
   const items = Array.isArray(values) ? values.filter(Boolean) : [];
   if (!items.length) return `<div class="table-note">${escapeHtml(emptyText)}</div>`;
@@ -322,10 +346,9 @@ function renderDiagnosis(incident) {
   if (!diagnosis || typeof diagnosis !== "object") {
     return `<section class="incident-section"><div class="subsection-title">Agent 诊断</div><div class="empty-inline">Agent 尚未提交结构化诊断。</div></section>`;
   }
-  const confidence = diagnosis.confidence ? tag(`置信度：${diagnosis.confidence}`, "amber") : "";
   return `<section class="incident-section">
     <div class="subsection-title">Agent 诊断</div>
-    <div class="diagnosis-header"><strong>${escapeHtml(diagnosis.summary || "诊断已完成")}</strong>${confidence}</div>
+    <div class="diagnosis-header"><strong>${escapeHtml(diagnosis.summary || "诊断已完成")}</strong></div>
     <dl class="incident-facts">
       <div><dt>根因分类</dt><dd>${escapeHtml(diagnosis.root_cause_category)}</dd></div>
       <div><dt>原因说明</dt><dd>${escapeHtml(diagnosis.root_cause)}</dd></div>
@@ -361,12 +384,21 @@ function renderRecoveryPlan(incident) {
 }
 
 function renderIncidentTimeline(incident) {
-  const timeline = Array.isArray(incident?.timeline) ? incident.timeline : [];
+  const timeline = Array.isArray(incident?.timeline)
+    ? incident.timeline.map((event, index) => ({ event, index })).sort((left, right) => {
+      const leftTime = Date.parse(left.event?.occurred_at || "");
+      const rightTime = Date.parse(right.event?.occurred_at || "");
+      if (Number.isNaN(leftTime) && Number.isNaN(rightTime)) return left.index - right.index;
+      if (Number.isNaN(leftTime)) return 1;
+      if (Number.isNaN(rightTime)) return -1;
+      return rightTime - leftTime || left.index - right.index;
+    }).map(({ event }) => event)
+    : [];
   return `<section class="incident-section timeline-section">
     <div class="subsection-title">处理时间线</div>
     ${timeline.length ? `<div class="agent-timeline">${timeline.map((event) => `<div class="timeline-entry">
       <div class="timeline-marker"></div>
-      <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(event.event_type || event.status || "事件更新")}${event.repeat_count > 1 ? ` × ${escapeHtml(event.repeat_count)}` : ""}</strong>${timelineContext(event) ? `<div class="timeline-context">${escapeHtml(timelineContext(event))}</div>` : ""}<p>${escapeHtml(event.summary || "无摘要")}${event.last_occurred_at ? `；最近一次 ${escapeHtml(formatTime(event.last_occurred_at))}` : ""}</p></div>
+      <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(eventTypeLabel(event))}${event.repeat_count > 1 ? ` × ${escapeHtml(event.repeat_count)}` : ""}</strong>${timelineContext(event) ? `<div class="timeline-context">${escapeHtml(timelineContext(event))}</div>` : ""}<p>${escapeHtml(event.summary || "无摘要")}${event.last_occurred_at ? `；最近一次 ${escapeHtml(formatTime(event.last_occurred_at))}` : ""}</p></div>
     </div>`).join("")}</div>` : `<div class="empty-inline">点击事件后加载 Collector 时间线；本地文件模式只显示当前事件内容。</div>`}
   </section>`;
 }
@@ -376,7 +408,7 @@ function renderIncidentDetail(deployment) {
   if (!incident) return `<div class="incident-detail"><div class="empty-state">当前部署没有故障事件</div></div>`;
   return `<div class="incident-detail">
     <div class="incident-detail-head">
-      <div><p class="eyebrow">INCIDENT DETAIL</p><h3>${escapeHtml(incident.incident_id || "incident")}</h3><div class="incident-subtitle">${escapeHtml(incident.service || incident.recovery_group || "未命名服务")} · ${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</div></div>
+      <div><p class="eyebrow">INCIDENT DETAIL</p><h3>故障事件：${escapeHtml(incidentServiceName(incident))}</h3><div class="incident-subtitle">${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</div></div>
       <div class="incident-status-stack"><span>监控：${escapeHtml(STATUS_LABELS[incident.monitor_status] || incident.monitor_status || incident.panel_status || "未知")}</span><span>Agent：${escapeHtml(STATUS_LABELS[incident.agent_status] || incident.agent_status || incident.status || "未处理")}</span></div>
     </div>
     <div class="incident-detail-grid">${renderDiagnosis(incident)}${renderRecoveryPlan(incident)}${renderIncidentTimeline(incident)}</div>
@@ -394,7 +426,18 @@ function renderIncidentModal() {
   if (visible) {
     content.innerHTML = renderIncidentDetail(deployment);
     const incident = incidentFor(deployment);
-    document.querySelector("#incident-modal-title").textContent = incident?.incident_id || "故障事件详情";
+    const serviceName = incidentServiceName(incident);
+    const nodeName = incidentNodeName(deployment, incident);
+    const signals = incident ? incidentSignals(incident) : [];
+    document.querySelector("#incident-modal-title").textContent = `故障事件：${serviceName}`;
+    document.querySelector("#incident-modal-context").textContent = [
+      nodeName,
+      deployment.deployment_key,
+      formatTime(incident?.updated_at || incident?.detected_at),
+    ].filter(Boolean).join(" · ");
+    const signalElement = document.querySelector("#incident-modal-signals");
+    signalElement.textContent = signals.length ? `当前信号：${signals.join(", ")}` : "";
+    signalElement.classList.toggle("hidden", !signals.length);
   } else {
     content.innerHTML = "";
   }
@@ -423,7 +466,7 @@ function renderEventBlock(deployment) {
   if (!incidents.length) return `<div class="event-block"><div class="empty-state">暂无事件记录</div></div>`;
   return `<div class="event-block">${incidents.map((incident) => `<button class="event-row ${incident.incident_id === state.selectedIncident ? "selected" : ""}" type="button" data-event-id="${escapeHtml(incident.incident_id || "")}">
     <div class="incident-meta"><span>${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</span>${statusBadge(incident.panel_status || "fault")}</div>
-    <div class="incident-name">${escapeHtml(incident.incident_id || "incident")}</div>
+    <div class="incident-name">故障事件：${escapeHtml(incidentServiceName(incident))}</div>
     <div class="incident-subtitle">${escapeHtml(incident.status || "detected")} · 当前信号：${escapeHtml(incidentSignals(incident).join(", ") || "无当前信号")}</div>
     <div class="incident-subtitle">${escapeHtml(incidentSummary(incident))}</div>
   </button>`).join("")}</div>`;
