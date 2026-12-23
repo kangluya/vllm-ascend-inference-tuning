@@ -31,6 +31,10 @@ body {
   color: var(--text);
 }
 
+body.modal-open {
+  overflow: hidden;
+}
+
 button,
 input,
 select {
@@ -168,7 +172,8 @@ h3 {
 }
 
 .page-shell {
-  width: min(1480px, calc(100% - 36px));
+  width: calc(100% - clamp(24px, 4vw, 96px));
+  max-width: none;
   margin: 0 auto;
   padding: 24px 0 48px;
 }
@@ -623,9 +628,7 @@ tbody tr {
 }
 
 .incident-detail {
-  margin-top: 18px;
-  border-top: 1px solid var(--line);
-  padding-top: 18px;
+  margin: 0;
 }
 
 .incident-detail-head,
@@ -806,6 +809,63 @@ tbody tr {
   font-size: 12px;
 }
 
+.incident-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+}
+
+.incident-modal-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(5, 9, 11, 0.78);
+  backdrop-filter: blur(2px);
+}
+
+.incident-modal-card {
+  position: relative;
+  z-index: 1;
+  width: min(1120px, calc(100vw - 48px));
+  max-height: min(92vh, 1080px);
+  overflow: auto;
+  border: 1px solid #3a474c;
+  border-radius: 8px;
+  background: var(--panel);
+  box-shadow: 0 24px 80px rgba(0, 0, 0, 0.45);
+}
+
+.incident-modal-header {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 18px;
+  padding: 18px 20px 14px;
+  border-bottom: 1px solid var(--line);
+  background: var(--panel);
+}
+
+.incident-modal-header h2 {
+  margin-bottom: 0;
+}
+
+.incident-modal-content {
+  padding: 20px;
+}
+
+.incident-modal-content .incident-detail-head {
+  display: none;
+}
+
+.incident-modal-content .incident-detail-grid {
+  margin: 0;
+}
+
 .hidden {
   display: none !important;
 }
@@ -850,7 +910,7 @@ tbody tr {
   }
 
   .page-shell {
-    width: min(100% - 22px, 1480px);
+    width: calc(100% - 22px);
     padding-top: 14px;
   }
 
@@ -890,6 +950,21 @@ tbody tr {
 
   .incident-status-stack {
     text-align: left;
+  }
+
+  .incident-modal {
+    padding: 10px;
+  }
+
+  .incident-modal-card {
+    width: 100%;
+    max-height: 94vh;
+  }
+
+  .incident-modal-header,
+  .incident-modal-content {
+    padding-left: 14px;
+    padding-right: 14px;
   }
 
   .detail-actions {

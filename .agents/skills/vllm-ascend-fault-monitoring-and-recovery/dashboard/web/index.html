@@ -25,7 +25,7 @@
     <main class="page-shell">
       <section class="notice-strip" aria-label="监控范围说明">
         <span class="notice-dot" aria-hidden="true"></span>
-        <span>中央看板汇聚监控心跳、结构化探针、故障事件和 Agent 诊断恢复记录；当前不采集真实业务吞吐、请求量或网关指标。</span>
+        <span>故障看板汇聚监控心跳、结构化探针、故障事件和 Agent 诊断恢复记录。</span>
       </section>
 
       <section class="kpi-grid" aria-label="集群摘要">
@@ -116,6 +116,20 @@
       <section id="detail-panel" class="panel detail-panel" aria-live="polite">
         <div class="empty-state">等待选择部署</div>
       </section>
+
+    <div id="incident-modal" class="incident-modal hidden" role="dialog" aria-modal="true" aria-labelledby="incident-modal-title" aria-hidden="true">
+      <div class="incident-modal-backdrop" data-close-incident="true"></div>
+      <section class="incident-modal-card">
+        <div class="incident-modal-header">
+          <div>
+            <p class="eyebrow">INCIDENT DETAIL</p>
+            <h2 id="incident-modal-title">故障事件详情</h2>
+          </div>
+          <button id="incident-modal-close" class="icon-button" type="button" title="关闭事件详情" aria-label="关闭事件详情">×</button>
+        </div>
+        <div id="incident-modal-content" class="incident-modal-content"></div>
+      </section>
+    </div>
     </main>
 
     <script type="module" src="/static/app.js"></script>

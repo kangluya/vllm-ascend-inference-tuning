@@ -4,6 +4,8 @@ const state = {
   selectedService: null,
   selectedIncident: null,
   incidentDetails: {},
+  incidentModalOpen: false,
+  incidentModalReturnFocus: null,
   search: "",
   status: "all",
   loading: false,
@@ -118,17 +120,6 @@ function serviceCount(deployment) {
   return `${healthy}/${total} 正常${fault ? ` · ${fault} 故障` : ""}${unknown ? ` · ${unknown} 未知` : ""}`;
 }
 
-function collectionSummary(deployment) {
-  if (deployment.collection_status === "unreachable") {
-    const failures = deployment.collection_consecutive_failures || 1;
-    return `SSH 采集不可达 · 连续 ${failures} 次`;
-  }
-  if (deployment.collection_status === "ok") {
-    return `SSH 采集正常 · ${formatTime(deployment.collection_last_success_at)}`;
-  }
-  return "HTTP 推送采集";
-}
-
 function deploymentForIncident(incident) {
   return state.data?.deployments?.find(
     (deployment) => deployment.deployment_key === incident?.deployment_key,
@@ -208,7 +199,6 @@ function renderDeployments() {
       <td>
         <div class="deployment-name">${escapeHtml(deployment.deployment_key)}</div>
         <div class="deployment-subtitle">${escapeHtml(firstService.role || firstService.host || "未提供角色")}</div>
-        <div class="deployment-subtitle">${escapeHtml(collectionSummary(deployment))}</div>
       </td>
       <td>${statusBadge(deployment.status)}</td>
       <td><span class="table-note">${escapeHtml(serviceCount(deployment))}</span></td>
@@ -248,12 +238,7 @@ function renderIncidents() {
   }).join("");
   list.querySelectorAll("[data-incident-key]").forEach((item) => {
     item.addEventListener("click", () => {
-      state.selectedDeployment = item.dataset.incidentKey;
-      state.selectedService = null;
-      state.selectedIncident = item.dataset.incidentId || null;
-      render();
-      void loadIncidentDetail(state.selectedDeployment, state.selectedIncident);
-      document.querySelector("#detail-panel")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      openIncidentModal(item.dataset.incidentKey, item.dataset.incidentId || null, item);
     });
   });
 }
@@ -264,7 +249,7 @@ function renderServiceTable(deployment) {
   const selectedService = services.find((service) => service.service_id === state.selectedService) || services.find((service) => service.status !== "healthy") || services[0];
   state.selectedService = selectedService?.service_id || null;
   return `<div class="service-table-wrap"><table>
-    <thead><tr><th>服务</th><th>角色 / 节点</th><th>状态</th><th>探针信号</th><th>最近巡检</th></tr></thead>
+    <thead><tr><th>服务</th><th>角色 / 节点</th><th>状态</th><th>探针信号</th></tr></thead>
     <tbody>${services.map((service) => {
       const config = service.config || {};
       return `<tr class="${service.service_id === state.selectedService ? "active" : ""}" data-service-id="${escapeHtml(service.service_id)}">
@@ -272,7 +257,6 @@ function renderServiceTable(deployment) {
         <td><div>${escapeHtml(config.role || "-")}</div><div class="service-meta">${escapeHtml(config.host || "-")}</div></td>
         <td>${statusBadge(service.status)}</td>
         <td>${serviceSignalMarkup(service)}</td>
-        <td><span class="table-note">${escapeHtml(formatAge(service.probe_age_seconds))}</span></td>
       </tr>`;
     }).join("")}</tbody>
   </table></div>`;
@@ -399,6 +383,41 @@ function renderIncidentDetail(deployment) {
   </div>`;
 }
 
+function renderIncidentModal() {
+  const modal = document.querySelector("#incident-modal");
+  const content = document.querySelector("#incident-modal-content");
+  const deployment = state.data?.deployments?.find((item) => item.deployment_key === state.selectedDeployment);
+  const visible = Boolean(state.incidentModalOpen && deployment);
+  modal.classList.toggle("hidden", !visible);
+  modal.setAttribute("aria-hidden", String(!visible));
+  document.body.classList.toggle("modal-open", visible);
+  if (visible) {
+    content.innerHTML = renderIncidentDetail(deployment);
+    const incident = incidentFor(deployment);
+    document.querySelector("#incident-modal-title").textContent = incident?.incident_id || "故障事件详情";
+  } else {
+    content.innerHTML = "";
+  }
+}
+
+function openIncidentModal(deploymentKey, incidentId, returnFocus = null) {
+  state.selectedDeployment = deploymentKey;
+  state.selectedIncident = incidentId || null;
+  state.incidentModalOpen = true;
+  state.incidentModalReturnFocus = returnFocus;
+  render();
+  document.querySelector("#incident-modal-close")?.focus();
+  void loadIncidentDetail(deploymentKey, incidentId);
+}
+
+function closeIncidentModal() {
+  state.incidentModalOpen = false;
+  const returnFocus = state.incidentModalReturnFocus;
+  state.incidentModalReturnFocus = null;
+  render();
+  if (returnFocus && document.contains(returnFocus)) returnFocus.focus();
+}
+
 function renderEventBlock(deployment) {
   const incidents = (deployment.incidents || []).slice(0, 12);
   if (!incidents.length) return `<div class="event-block"><div class="empty-state">暂无事件记录</div></div>`;
@@ -421,14 +440,13 @@ function renderDetail() {
   const selectedService = selectedServiceFor(deployment);
   panel.innerHTML = `<div class="detail-content">
     <div class="detail-top">
-      <div><p class="eyebrow">DEPLOYMENT DETAIL</p><h2>${escapeHtml(deployment.deployment_key)}</h2><div class="detail-meta"><span>目录：${escapeHtml(deployment.deployment_dir)}</span><span>最近心跳：${escapeHtml(formatAge(deployment.heartbeat_age_seconds))}</span><span>巡检次数：${escapeHtml(deployment.heartbeat_count ?? "-")}</span><span>采集：${escapeHtml(collectionSummary(deployment))}</span></div>${deployment.collection_last_error ? `<div class="deployment-subtitle">最近错误：${escapeHtml(deployment.collection_last_error)}</div>` : ""}</div>
+      <div><p class="eyebrow">DEPLOYMENT DETAIL</p><h2>${escapeHtml(deployment.deployment_key)}</h2><div class="detail-meta"><span>目录：${escapeHtml(deployment.deployment_dir)}</span></div></div>
       <div class="detail-actions"><span class="detail-label">当前状态</span>${statusBadge(deployment.status)}</div>
     </div>
     <div class="detail-grid">
       <div><div class="subsection-title">服务状态</div>${renderServiceTable(deployment)}</div>
       <div><div class="subsection-title">当前服务探针</div>${renderProbeBlock(selectedService)}<div class="subsection-title" style="margin-top: 18px">事件时间线</div>${renderEventBlock(deployment)}</div>
     </div>
-    ${renderIncidentDetail(deployment)}
   </div>`;
   panel.querySelectorAll("[data-service-id]").forEach((row) => {
     row.addEventListener("click", () => {
@@ -438,9 +456,7 @@ function renderDetail() {
   });
   panel.querySelectorAll("[data-event-id]").forEach((row) => {
     row.addEventListener("click", () => {
-      state.selectedIncident = row.dataset.eventId || null;
-      renderDetail();
-      void loadIncidentDetail(deployment.deployment_key, state.selectedIncident);
+      openIncidentModal(deployment.deployment_key, row.dataset.eventId || null, row);
     });
   });
 }
@@ -452,7 +468,7 @@ async function loadIncidentDetail(deploymentKey, incidentId) {
     const response = await fetch(`/api/v1/incidents/${encodeURIComponent(deploymentKey)}/${encodeURIComponent(incidentId)}`, { cache: "no-store" });
     if (!response.ok) return;
     state.incidentDetails[cacheKey] = await response.json();
-    renderDetail();
+    renderIncidentModal();
   } catch {
     // Local-file mode intentionally has no central incident timeline endpoint.
   }
@@ -463,6 +479,7 @@ function render() {
   renderDeployments();
   renderIncidents();
   renderDetail();
+  renderIncidentModal();
 }
 
 async function loadDashboard() {
@@ -499,6 +516,14 @@ document.querySelector("#search-input").addEventListener("input", (event) => {
 document.querySelector("#status-filter").addEventListener("change", (event) => {
   state.status = event.target.value;
   render();
+});
+
+document.querySelector("#incident-modal-close").addEventListener("click", closeIncidentModal);
+document.querySelector("#incident-modal").addEventListener("click", (event) => {
+  if (event.target.matches("[data-close-incident]")) closeIncidentModal();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && state.incidentModalOpen) closeIncidentModal();
 });
 
 loadDashboard();
