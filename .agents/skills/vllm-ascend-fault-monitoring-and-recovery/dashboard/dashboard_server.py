@@ -74,6 +74,19 @@ def _age_seconds(value: Any) -> float | None:
     return max(0.0, (datetime.now(timezone.utc) - parsed).total_seconds())
 
 
+def _monitor_observed_at(snapshot: Mapping[str, Any]) -> Any:
+    """Return the monitor's probe completion time, not collector receipt time."""
+
+    monitor = _as_dict(snapshot.get("monitor"))
+    probe_round = _as_dict(snapshot.get("probe_round"))
+    return (
+        monitor.get("last_probe_completed_at")
+        or probe_round.get("completed_at")
+        or monitor.get("updated_at")
+        or snapshot.get("observed_at")
+    )
+
+
 def _status_label(status: str) -> str:
     return {
         "healthy": "正常",
@@ -194,6 +207,7 @@ class DashboardRepository:
         incidents: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         probe_round = _as_dict(state.get("probe_round"))
+        previous_round = _as_dict(state.get("last_completed_probe_round"))
         recorded_results = {}
         for result in _as_list(probe_round.get("service_results")):
             if isinstance(result, Mapping):
@@ -207,6 +221,12 @@ class DashboardRepository:
 
         active_incidents = self._active_incidents(incidents)
         monitor_stale = self._monitor_stale(manifest, state)
+        current_round_completed = probe_round.get("status") == "completed"
+        probe_completed_at = (
+            _as_dict(state.get("probe_round")).get("completed_at")
+            or state.get("last_probe_completed_at")
+            or state.get("updated_at")
+        )
         rows: list[dict[str, Any]] = []
         for configured in _as_list(manifest.get("services")):
             if not isinstance(configured, Mapping):
@@ -214,7 +234,28 @@ class DashboardRepository:
             service = dict(configured)
             service_id = self._service_id(service)
             result = recorded_results.get(service_id, {})
-            signals = [str(signal) for signal in _as_list(result.get("signals"))]
+            current_signals = [
+                str(signal) for signal in _as_list(result.get("signals"))
+            ]
+            previous_result = next(
+                (
+                    item
+                    for item in _as_list(previous_round.get("service_results"))
+                    if isinstance(item, Mapping)
+                    and self._service_id(item) == service_id
+                ),
+                {},
+            )
+            previous_signals = [
+                str(signal) for signal in _as_list(previous_result.get("signals"))
+            ]
+            has_recorded_probe = bool(result)
+            signals_from_previous_round = (
+                not current_round_completed
+                and not has_recorded_probe
+                and bool(previous_signals)
+            )
+            signals = previous_signals if signals_from_previous_round else current_signals
             inconclusive = [
                 str(name) for name in _as_list(result.get("inconclusive_probes"))
             ]
@@ -256,7 +297,11 @@ class DashboardRepository:
                     "observation": observation,
                     "probe_results": probe_results,
                     "incidents": related_incidents,
-                    "has_recorded_probe": bool(result),
+                    "has_recorded_probe": has_recorded_probe,
+                    "signals_from_previous_round": signals_from_previous_round,
+                    "probe_round_status": probe_round.get("status"),
+                    "probe_completed_at": probe_completed_at,
+                    "probe_age_seconds": _age_seconds(probe_completed_at),
                 }
             )
         return rows
@@ -271,7 +316,13 @@ class DashboardRepository:
             interval = float(manifest.get("probe_interval_seconds", 30))
         except (TypeError, ValueError):
             interval = 30.0
-        age = _age_seconds(state.get("updated_at"))
+        probe_round = _as_dict(state.get("probe_round"))
+        observed_at = (
+            probe_round.get("completed_at")
+            or state.get("last_probe_completed_at")
+            or state.get("updated_at")
+        )
+        age = _age_seconds(observed_at)
         return age is None or age > max(90.0, interval * 3)
 
     def _snapshot(self, manifest_path: Path) -> dict[str, Any]:
@@ -315,7 +366,11 @@ class DashboardRepository:
         else:
             status = "attention"
 
-        heartbeat_age = _age_seconds(state.get("updated_at"))
+        monitor_observed_at = (
+            _as_dict(state.get("probe_round")).get("completed_at")
+            or state.get("last_probe_completed_at")
+            or state.get("updated_at")
+        )
         probe_round = _as_dict(state.get("probe_round"))
         return {
             "deployment_key": _text(
@@ -326,8 +381,8 @@ class DashboardRepository:
             "status": status,
             "status_label": _status_label(status),
             "monitor_status": _text(state.get("status"), "no_data"),
-            "monitor_updated_at": state.get("updated_at"),
-            "heartbeat_age_seconds": heartbeat_age,
+            "monitor_updated_at": monitor_observed_at,
+            "heartbeat_age_seconds": _age_seconds(monitor_observed_at),
             "monitor_stale": monitor_stale,
             "heartbeat_count": state.get("heartbeat_count"),
             "probe_round": probe_round,
@@ -443,7 +498,7 @@ class CollectorDashboardRepository:
             interval = float(manifest.get("probe_interval_seconds", 30))
         except (TypeError, ValueError):
             interval = 30.0
-        age = _age_seconds(snapshot.get("_received_at"))
+        age = _age_seconds(_monitor_observed_at(snapshot))
         return age is None or age > max(90.0, interval * 3)
 
     def _services(
@@ -484,6 +539,23 @@ class CollectorDashboardRepository:
             has_unknown = any(
                 incident.get("panel_status") == "unknown" for incident in related
             )
+            observation = _as_dict(item.get("observation"))
+            probe_results = _as_dict(
+                item.get("probe_results") or observation.get("probe_results")
+            )
+            has_recorded_probe = bool(observation or probe_results)
+            probe_round = _as_dict(snapshot.get("probe_round"))
+            previous_signals = [
+                str(signal) for signal in _as_list(item.get("previous_signals"))
+            ]
+            current_round_completed = probe_round.get("status") == "completed"
+            signals_from_previous_round = (
+                not current_round_completed
+                and not has_recorded_probe
+                and bool(previous_signals)
+            )
+            if signals_from_previous_round:
+                signals = previous_signals
             if has_fault or signals and not set(signals).issubset(UNKNOWN_SIGNALS):
                 status = "fault"
             elif has_unknown or signals or inconclusive:
@@ -494,9 +566,11 @@ class CollectorDashboardRepository:
                 status = _text(item.get("status"), "healthy")
                 if status not in {"healthy", "fault", "unknown", "attention"}:
                     status = "healthy"
-            observation = _as_dict(item.get("observation"))
-            probe_results = _as_dict(
-                item.get("probe_results") or observation.get("probe_results")
+            probe_completed_at = (
+                probe_round.get("completed_at")
+                or _as_dict(snapshot.get("monitor")).get("last_probe_completed_at")
+                or _as_dict(snapshot.get("monitor")).get("updated_at")
+                or snapshot.get("observed_at")
             )
             rows.append(
                 {
@@ -509,7 +583,11 @@ class CollectorDashboardRepository:
                     "observation": observation,
                     "probe_results": probe_results,
                     "incidents": related,
-                    "has_recorded_probe": bool(observation or probe_results),
+                    "has_recorded_probe": has_recorded_probe,
+                    "signals_from_previous_round": signals_from_previous_round,
+                    "probe_round_status": probe_round.get("status"),
+                    "probe_completed_at": probe_completed_at,
+                    "probe_age_seconds": _age_seconds(probe_completed_at),
                 }
             )
         return rows
@@ -570,8 +648,8 @@ class CollectorDashboardRepository:
             "status_label": _status_label(status),
             "agent_status": pending_agent_statuses[0] if pending_agent_statuses else "idle",
             "monitor_status": _text(monitor.get("status"), "no_data"),
-            "monitor_updated_at": monitor.get("updated_at") or snapshot.get("observed_at"),
-            "heartbeat_age_seconds": _age_seconds(snapshot.get("_received_at")),
+            "monitor_updated_at": _monitor_observed_at(snapshot),
+            "heartbeat_age_seconds": _age_seconds(_monitor_observed_at(snapshot)),
             "monitor_stale": monitor_stale,
             "collection": collection,
             "collection_status": collection.get("status") or "push",

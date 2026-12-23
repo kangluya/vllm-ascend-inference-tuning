@@ -77,6 +77,7 @@ class FaultProbeTests(unittest.TestCase):
         self.assertEqual(observation["probe_results"]["process"]["kind"], "command_timeout")
         self.assertEqual(observation["probe_results"]["npu"]["kind"], "ssh_failed")
         self.assertEqual(observation["probe_results"]["business_probe"]["kind"], "command_execution_failed")
+        self.assertNotIn("elapsed_ms", observation["probe_results"]["process"])
         self.assertEqual(_signals(observation), ["probe_execution_error"])
 
     def test_business_probe_checks_json_error_and_preserves_curl_result(self) -> None:

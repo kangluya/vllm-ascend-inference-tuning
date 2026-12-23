@@ -94,7 +94,20 @@ function tag(value, tone = "") {
 function signalTags(signals, unknown = false) {
   const values = Array.isArray(signals) ? signals : [];
   if (!values.length && !unknown) return `<span class="table-note">无异常信号</span>`;
+  if (!values.length && unknown) return `<span class="table-note">暂无可确认信号</span>`;
   return values.map((value) => tag(value, unknown ? "amber" : "red")).join("");
+}
+
+function serviceSignalMarkup(service) {
+  const signals = Array.isArray(service?.signals) ? service.signals : [];
+  const unknown = service?.status === "unknown" || service?.inconclusive_probes?.length > 0;
+  if (service?.signals_from_previous_round && signals.length) {
+    return `<span class="table-note">沿用上一轮：</span>${signalTags(signals, unknown)}`;
+  }
+  if (!service?.has_recorded_probe && !signals.length) {
+    return `<span class="table-note">本轮探测中</span>`;
+  }
+  return signalTags(signals, unknown);
 }
 
 function serviceCount(deployment) {
@@ -114,6 +127,50 @@ function collectionSummary(deployment) {
     return `SSH 采集正常 · ${formatTime(deployment.collection_last_success_at)}`;
   }
   return "HTTP 推送采集";
+}
+
+function deploymentForIncident(incident) {
+  return state.data?.deployments?.find(
+    (deployment) => deployment.deployment_key === incident?.deployment_key,
+  );
+}
+
+function incidentSignals(incident) {
+  const deployment = deploymentForIncident(incident);
+  const service = deployment?.services?.find(
+    (item) =>
+      item.service_id === incident?.service ||
+      (item.incidents || []).some(
+        (related) => related.incident_id === incident?.incident_id,
+      ),
+  );
+  if (service?.has_recorded_probe) {
+    return Array.isArray(service.signals) ? service.signals : [];
+  }
+  return Array.isArray(incident?.signals) ? incident.signals : [];
+}
+
+function timelineContext(event) {
+  const affected = Array.isArray(event?.affected_services)
+    ? event.affected_services.filter(Boolean).join(", ")
+    : "";
+  const service = event?.service || affected;
+  const signals = Array.isArray(event?.signals)
+    ? event.signals.filter(Boolean).join(", ")
+    : "";
+  return [service, event?.node, signals ? `信号：${signals}` : ""]
+    .filter(Boolean)
+    .join(" · ");
+}
+
+function probeEmptyMessage(service) {
+  if (!service?.has_recorded_probe) {
+    if (service?.probe_round_status === "running") {
+      return "当前轮次正在探测，请等待监控进程完成下一轮巡检后查看最新结果。";
+    }
+    return "当前轮次还没有可展示的探针结果，请等待监控进程完成下一轮巡检。";
+  }
+  return "当前轮次没有返回可展开的探针明细。";
 }
 
 function deploymentMatches(deployment) {
@@ -181,12 +238,12 @@ function renderIncidents() {
   document.querySelector("#incident-empty").classList.toggle("hidden", incidents.length > 0);
   list.innerHTML = incidents.map((incident) => {
     const panelStatus = incident.panel_status || "fault";
-    const signals = Array.isArray(incident.signals) ? incident.signals : [];
+    const signals = incidentSignals(incident);
     return `<button class="incident-item" type="button" data-incident-key="${escapeHtml(incident.deployment_key)}" data-incident-id="${escapeHtml(incident.incident_id || "")}">
       <div class="incident-meta"><span>${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</span>${statusBadge(panelStatus)}</div>
       <div class="incident-name">${escapeHtml(incident.service || incident.recovery_group || "未命名服务")}</div>
       <div class="incident-subtitle">${escapeHtml(incident.deployment_key)} · ${escapeHtml(incident.status || "detected")}</div>
-      <div class="incident-signals">${signalTags(signals, panelStatus === "unknown")}</div>
+      <div class="incident-signals">当前信号：${signalTags(signals, panelStatus === "unknown")}</div>
     </button>`;
   }).join("");
   list.querySelectorAll("[data-incident-key]").forEach((item) => {
@@ -207,14 +264,15 @@ function renderServiceTable(deployment) {
   const selectedService = services.find((service) => service.service_id === state.selectedService) || services.find((service) => service.status !== "healthy") || services[0];
   state.selectedService = selectedService?.service_id || null;
   return `<div class="service-table-wrap"><table>
-    <thead><tr><th>服务</th><th>角色 / 节点</th><th>状态</th><th>探针信号</th></tr></thead>
+    <thead><tr><th>服务</th><th>角色 / 节点</th><th>状态</th><th>探针信号</th><th>最近巡检</th></tr></thead>
     <tbody>${services.map((service) => {
       const config = service.config || {};
       return `<tr class="${service.service_id === state.selectedService ? "active" : ""}" data-service-id="${escapeHtml(service.service_id)}">
         <td><strong>${escapeHtml(service.service_id)}</strong><div class="service-meta">${escapeHtml(config.deployment_mode || "container")}</div></td>
         <td><div>${escapeHtml(config.role || "-")}</div><div class="service-meta">${escapeHtml(config.host || "-")}</div></td>
         <td>${statusBadge(service.status)}</td>
-        <td>${signalTags(service.signals, service.status === "unknown" || service.inconclusive_probes?.length > 0)}</td>
+        <td>${serviceSignalMarkup(service)}</td>
+        <td><span class="table-note">${escapeHtml(formatAge(service.probe_age_seconds))}</span></td>
       </tr>`;
     }).join("")}</tbody>
   </table></div>`;
@@ -231,14 +289,12 @@ function renderProbeBlock(service) {
   const observation = service.observation || {};
   const header = `<div class="probe-title"><div><h3>${escapeHtml(service.service_id)}</h3><span class="service-meta">最近一轮结构化探针结果</span></div>${statusBadge(service.status)}</div>`;
   if (!entries.length) {
-    return `<div class="probe-block">${header}<div class="empty-state">该部署目录还没有记录完整的 service_results，请等待监控进程完成下一轮巡检。</div></div>`;
+    return `<div class="probe-block">${header}<div class="empty-state">${escapeHtml(probeEmptyMessage(service))}</div></div>`;
   }
   return `<div class="probe-block">${header}${entries.map(([name, detail]) => {
     const outcome = detail?.outcome || "unknown";
     const kind = detail?.kind || "-";
-    const code = detail?.returncode == null ? "-" : detail.returncode;
-    const elapsed = detail?.elapsed_ms == null ? "-" : `${detail.elapsed_ms} ms`;
-    return `<div class="probe-row"><span class="probe-name">${escapeHtml(name)}</span><span class="probe-kind">${escapeHtml(kind)} · rc ${escapeHtml(code)} · ${escapeHtml(elapsed)}</span><span class="probe-outcome ${escapeHtml(outcome)}">${escapeHtml(OUTCOME_LABELS[outcome] || outcome)}</span></div>`;
+    return `<div class="probe-row"><span class="probe-name">${escapeHtml(name)}</span><span class="probe-kind">${escapeHtml(kind)}</span><span class="probe-outcome ${escapeHtml(outcome)}">${escapeHtml(OUTCOME_LABELS[outcome] || outcome)}</span></div>`;
   }).join("")}<div class="detail-meta" style="margin-top: 11px"><span>进程：${escapeHtml(String(observation.process_present ?? "未记录"))}</span><span>readiness：${escapeHtml(String(observation.readiness_ok ?? "未记录"))}</span><span>NPU：${escapeHtml(String(observation.npu_healthy ?? "未记录"))}</span></div></div>`;
 }
 
@@ -326,7 +382,7 @@ function renderIncidentTimeline(incident) {
     <div class="subsection-title">处理时间线</div>
     ${timeline.length ? `<div class="agent-timeline">${timeline.map((event) => `<div class="timeline-entry">
       <div class="timeline-marker"></div>
-      <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(event.event_type || event.status || "事件更新")}${event.repeat_count > 1 ? ` × ${escapeHtml(event.repeat_count)}` : ""}</strong><p>${escapeHtml(event.summary || "无摘要")}${event.last_occurred_at ? `；最近一次 ${escapeHtml(formatTime(event.last_occurred_at))}` : ""}</p></div>
+      <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(event.event_type || event.status || "事件更新")}${event.repeat_count > 1 ? ` × ${escapeHtml(event.repeat_count)}` : ""}</strong>${timelineContext(event) ? `<div class="timeline-context">${escapeHtml(timelineContext(event))}</div>` : ""}<p>${escapeHtml(event.summary || "无摘要")}${event.last_occurred_at ? `；最近一次 ${escapeHtml(formatTime(event.last_occurred_at))}` : ""}</p></div>
     </div>`).join("")}</div>` : `<div class="empty-inline">点击事件后加载 Collector 时间线；本地文件模式只显示当前事件内容。</div>`}
   </section>`;
 }
@@ -349,7 +405,7 @@ function renderEventBlock(deployment) {
   return `<div class="event-block">${incidents.map((incident) => `<button class="event-row ${incident.incident_id === state.selectedIncident ? "selected" : ""}" type="button" data-event-id="${escapeHtml(incident.incident_id || "")}">
     <div class="incident-meta"><span>${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</span>${statusBadge(incident.panel_status || "fault")}</div>
     <div class="incident-name">${escapeHtml(incident.incident_id || "incident")}</div>
-    <div class="incident-subtitle">${escapeHtml(incident.status || "detected")} · ${escapeHtml((incident.signals || []).join(", ") || "无信号")}</div>
+    <div class="incident-subtitle">${escapeHtml(incident.status || "detected")} · 当前信号：${escapeHtml(incidentSignals(incident).join(", ") || "无当前信号")}</div>
     <div class="incident-subtitle">${escapeHtml(incidentSummary(incident))}</div>
   </button>`).join("")}</div>`;
 }

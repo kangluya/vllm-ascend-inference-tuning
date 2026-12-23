@@ -206,6 +206,7 @@ class DashboardRepositoryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteCollectorStore(Path(directory) / "collector.db")
             try:
+                completed_at = datetime.now(timezone.utc).isoformat()
                 store.ingest_snapshot(
                     {
                         "schema_version": 1,
@@ -294,8 +295,13 @@ class DashboardRepositoryTests(unittest.TestCase):
                         "deployment_key": "deployment-1",
                         "monitor_id": "control-host-a",
                         "sequence": 8,
-                        "observed_at": "2026-12-20T10:02:00+00:00",
-                        "monitor": {"status": "running", "heartbeat_count": 8},
+                        "observed_at": completed_at,
+                        "monitor": {
+                            "status": "running",
+                            "heartbeat_count": 8,
+                            "last_probe_completed_at": completed_at,
+                            "updated_at": completed_at,
+                        },
                         "manifest": {"probe_interval_seconds": 30},
                         "services": [
                             {
@@ -317,7 +323,7 @@ class DashboardRepositoryTests(unittest.TestCase):
                                 "status": "recovered_observed",
                                 "service": "decode-0",
                                 "signals": ["process_missing"],
-                                "updated_at": "2026-12-20T10:02:00+00:00",
+                                "updated_at": completed_at,
                             }
                         ],
                     }
@@ -327,6 +333,98 @@ class DashboardRepositoryTests(unittest.TestCase):
                 self.assertEqual(recovered["agent_status"], "waiting_for_user")
                 detail = repository.incident("deployment-1", "incident-1")
                 self.assertEqual(len(detail["timeline"]), 1)
+            finally:
+                store.close()
+
+    def test_collector_uses_monitor_probe_time_and_carries_previous_service_signals(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                completed_at = "2026-12-20T10:00:00+00:00"
+                store.ingest_snapshot(
+                    {
+                        "schema_version": 1,
+                        "deployment_key": "deployment-1",
+                        "monitor_id": "control-host-a",
+                        "sequence": 3,
+                        "observed_at": completed_at,
+                        "monitor": {
+                            "status": "running",
+                            "heartbeat_count": 3,
+                            "updated_at": completed_at,
+                            "last_probe_completed_at": completed_at,
+                        },
+                        "probe_round": {"status": "running", "completed_at": None},
+                        "manifest": {"probe_interval_seconds": 30},
+                        "services": [
+                            {
+                                "service_id": "prefill-0",
+                                "config": {
+                                    "service_id": "prefill-0",
+                                    "role": "prefill",
+                                    "host": "npu-node-a",
+                                },
+                                "signals": [],
+                                "previous_signals": ["process_missing"],
+                                "inconclusive_probes": [],
+                                "observation": {},
+                                "probe_results": {},
+                            }
+                        ],
+                        "incidents": [
+                            {
+                                "incident_id": "incident-1",
+                                "status": "detected",
+                                "service": "prefill-0",
+                                "node": "npu-node-a",
+                                "signals": ["readiness_failed"],
+                                "updated_at": completed_at,
+                            }
+                        ],
+                    }
+                )
+
+                deployment = CollectorDashboardRepository(store).dashboard()[
+                    "deployments"
+                ][0]
+                service = deployment["services"][0]
+                self.assertEqual(deployment["monitor_updated_at"], completed_at)
+                self.assertEqual(service["probe_completed_at"], completed_at)
+                self.assertEqual(service["signals"], ["process_missing"])
+                self.assertTrue(service["signals_from_previous_round"])
+                self.assertFalse(service["has_recorded_probe"])
+                self.assertEqual(service["status"], "fault")
+                self.assertGreater(deployment["heartbeat_age_seconds"], 0)
+            finally:
+                store.close()
+
+    def test_incident_timeline_keeps_service_node_and_signals(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_event(
+                    {
+                        "event_id": "monitor-event-1",
+                        "source": "monitor",
+                        "actor_id": "control-host-a",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "incident_observed",
+                        "status": "detected",
+                        "occurred_at": "2026-12-20T10:00:00+00:00",
+                        "service": "prefill-0",
+                        "node": "npu-node-a",
+                        "signals": ["process_missing"],
+                        "summary": "监控进程更新故障事件",
+                    }
+                )
+
+                detail = store.incident("deployment-1", "incident-1")
+                self.assertEqual(detail["timeline"][0]["service"], "prefill-0")
+                self.assertEqual(detail["timeline"][0]["node"], "npu-node-a")
+                self.assertEqual(
+                    detail["timeline"][0]["signals"], ["process_missing"]
+                )
             finally:
                 store.close()
 

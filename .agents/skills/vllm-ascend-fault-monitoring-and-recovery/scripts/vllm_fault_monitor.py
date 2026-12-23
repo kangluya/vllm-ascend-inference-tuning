@@ -256,7 +256,6 @@ def _probe_details(
     name: str,
     command: Sequence[str],
     result: CommandResult,
-    elapsed_ms: int,
     *,
     deployment_mode: str = DEFAULT_DEPLOYMENT_MODE,
 ) -> dict[str, Any]:
@@ -318,7 +317,6 @@ def _probe_details(
         "outcome": outcome,
         "kind": kind,
         "returncode": result.returncode,
-        "elapsed_ms": elapsed_ms,
     }
     if http_status is not None:
         detail["http_status"] = http_status
@@ -371,13 +369,11 @@ def _service_probe(
         ]
 
     def run_probe(name: str, command: Sequence[str]) -> CommandResult:
-        start = time.monotonic()
         result = executor.run(host, command)
         detail = _probe_details(
             name,
             command,
             result,
-            int((time.monotonic() - start) * 1000),
             deployment_mode=deployment_mode,
         )
         probe_results[name] = detail
@@ -949,6 +945,18 @@ class Monitor:
             for result in probe_round.get("service_results", [])
             if isinstance(result, Mapping)
         }
+        previous_round_value = self.state.get("last_completed_probe_round", {})
+        previous_round = (
+            dict(previous_round_value)
+            if isinstance(previous_round_value, Mapping)
+            else {}
+        )
+        previous_results = {
+            str(result.get("service_id")): result
+            for result in previous_round.get("service_results", [])
+            if isinstance(result, Mapping)
+        }
+        current_round_completed = probe_round.get("status") == "completed"
         services: list[dict[str, Any]] = []
         for service in self.services:
             service_id = str(
@@ -960,16 +968,24 @@ class Monitor:
                 if isinstance(result.get("observation"), Mapping)
                 else {}
             )
+            previous_result = previous_results.get(service_id, {})
+            previous_signals = (
+                []
+                if current_round_completed
+                else list(previous_result.get("signals", []))
+            )
             services.append(
                 {
                     "service_id": service_id,
                     "config": _dashboard_service_config(service),
                     "signals": list(result.get("signals", [])),
+                    "previous_signals": previous_signals,
                     "inconclusive_probes": list(
                         result.get("inconclusive_probes", [])
                     ),
                     "observation": observation,
                     "probe_results": dict(observation.get("probe_results", {})),
+                    "probe_round_status": probe_round.get("status"),
                 }
             )
         incidents: list[dict[str, Any]] = []
@@ -1522,10 +1538,25 @@ class Monitor:
         if include_business_probe:
             self.last_business_probe_started = started
         track_state = self.current_status is not None
+        previous_completed_round_value = self.state.get(
+            "last_completed_probe_round", {}
+        )
+        previous_completed_round = (
+            dict(previous_completed_round_value)
+            if isinstance(previous_completed_round_value, Mapping)
+            else {}
+        )
+        current_round_value = self.state.get("probe_round")
+        if (
+            isinstance(current_round_value, Mapping)
+            and current_round_value.get("status") == "completed"
+        ):
+            previous_completed_round = dict(current_round_value)
         if track_state:
             self.write_state(
                 self.current_status,
                 heartbeat_count=self.heartbeat_count,
+                last_completed_probe_round=previous_completed_round,
                 probe_round={
                     "sequence": sequence,
                     "status": "running",
@@ -1587,9 +1618,11 @@ class Monitor:
                         "problem_services": problem_services,
                         "service_results": service_results,
                     },
+                    "last_completed_probe_round": previous_completed_round,
                 }
                 if completed_at is not None:
                     extra["last_probe_completed_at"] = completed_at
+                    extra["last_completed_probe_round"] = dict(extra["probe_round"])
                 self.write_state(self.current_status, **extra)
                 if completed_at is not None:
                     self.dashboard_publisher.enqueue_snapshot(

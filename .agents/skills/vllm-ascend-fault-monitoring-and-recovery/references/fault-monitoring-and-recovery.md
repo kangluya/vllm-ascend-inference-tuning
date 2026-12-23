@@ -238,7 +238,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；
 - `probe_interval_seconds` 控制基础全量巡检周期；
 - `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行部署形态对应的状态检查、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
-- `monitor-state.json` 的 `probe_round.service_results` 保存最近一轮各服务的结构化探针结果，包括 observation、probe_results、outcome、kind、returncode 和 elapsed_ms，不保存命令输出；旧状态文件没有该字段时，面板会显示“等待下一轮巡检”并继续兼容读取 `problem_services`；
+- `monitor-state.json` 的 `probe_round.service_results` 保存最近一轮各服务的结构化探针结果，包括 observation、probe_results、outcome、kind 和 returncode，不保存命令输出；旧状态文件没有该字段时，面板会显示“等待下一轮巡检”并继续兼容读取 `problem_services`；
 - services：本次部署中需要持续观察的服务；
 - service_id：服务稳定标识；
 - role：服务角色，例如 master、worker、prefill、decode、proxy 或 mooncake；
