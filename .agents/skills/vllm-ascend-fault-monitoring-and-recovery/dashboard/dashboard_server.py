@@ -17,7 +17,7 @@ from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
-from urllib.parse import unquote, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 try:
     from .collector_store import CollectorValidationError, SQLiteCollectorStore
@@ -213,7 +213,7 @@ def _build_fault_metrics(
                 )
 
     detected_in_window = {
-        key: value for key, value in detected.items() if value.date() >= first_day
+        key: value for key, value in detected.items() if first_day <= value.date() <= now.date()
     }
     daily_items: dict[date, list[dict[str, Any]]] = {
         item_date: [] for item_date in daily
@@ -221,29 +221,22 @@ def _build_fault_metrics(
     for key, timestamp in detected_in_window.items():
         if timestamp.date() in daily:
             daily[timestamp.date()] += 1
-            daily_items[timestamp.date()].append(
-                dict(
-                    metadata.get(
-                        key,
-                        {"deployment_key": key[0], "incident_id": key[1]},
-                    )
-                )
-            )
+            daily_items[timestamp.date()].append(metadata[key])
 
     recovered_in_window = {
         key: value
         for key, value in recovered.items()
         if key in detected_in_window
     }
-    durations = [
-        max(0.0, (recovered_at - detected_in_window[key]).total_seconds())
-        for key, recovered_at in recovered_in_window.items()
-    ]
+    durations = []
     bucket_counts = {label: 0 for label, _ in RECOVERY_DURATION_BUCKETS}
-    for duration in durations:
-        for label, upper_bound in RECOVERY_DURATION_BUCKETS:
+    for key, recovered_at in recovered_in_window.items():
+        duration = max(0.0, (recovered_at - detected_in_window[key]).total_seconds())
+        durations.append(duration)
+        for index, (label, upper_bound) in enumerate(RECOVERY_DURATION_BUCKETS):
             if upper_bound is None or duration < upper_bound:
                 bucket_counts[label] += 1
+                metadata[key]["duration_bucket"] = index
                 break
 
     average = sum(durations) / len(durations) if durations else None
@@ -601,8 +594,11 @@ class DashboardRepository:
         snapshots.sort(key=lambda item: item.get("deployment_key", ""))
         return snapshots
 
-    def dashboard(self) -> dict[str, Any]:
+    def dashboard(self, *, window_days: int = 7, deployment_key: str = "") -> dict[str, Any]:
         deployments = self.snapshots()
+        keys = [item["deployment_key"] for item in deployments]
+        if deployment_key:
+            deployments = [item for item in deployments if item["deployment_key"] == deployment_key]
         incidents = [
             {
                 **item,
@@ -618,6 +614,7 @@ class DashboardRepository:
         return {
             "generated_at": utc_now(),
             "source": str(self.root or self.manifest or ""),
+            "deployment_keys": keys,
             "scope": "health_and_fault_monitoring",
             "business_traffic_metrics": False,
             "gateway_metrics": False,
@@ -641,7 +638,7 @@ class DashboardRepository:
             },
             "deployments": deployments,
             "incidents": incidents,
-            "fault_metrics": _build_fault_metrics([], incidents),
+            "fault_metrics": _build_fault_metrics([], incidents, window_days=window_days),
         }
 
     def deployment(self, deployment_key: str) -> dict[str, Any] | None:
@@ -874,15 +871,32 @@ class CollectorDashboardRepository:
         snapshots.sort(key=lambda item: _text(item.get("deployment_key")))
         return snapshots
 
-    def dashboard(self) -> dict[str, Any]:
+    def dashboard(self, *, window_days: int = 7, deployment_key: str = "") -> dict[str, Any]:
         deployments = self.snapshots()
-        all_incidents = self.store.incidents()
-        incident_events = self.store.incident_events()
-        incidents = [
-            {**item, "deployment_key": deployment["deployment_key"]}
-            for deployment in deployments
-            for item in deployment.get("incidents", [])
-        ]
+        # Incident notifications can arrive before the first snapshot.
+        incidents = self.store.incidents()
+        keys = sorted({item["deployment_key"] for item in deployments + incidents})
+        if deployment_key:
+            deployments = [item for item in deployments if item["deployment_key"] == deployment_key]
+            incidents = [item for item in incidents if item["deployment_key"] == deployment_key]
+        incident_events = self.store.incident_events(deployment_key or None)
+        # Share the first timestamp of each recorded phase with the list view.
+        # Keep full event payloads on the detail endpoint, not in every poll.
+        phases: dict[tuple[str, str], dict[str, datetime]] = {}
+        for event in incident_events:
+            key = _metric_key(event)
+            phase = event.get("status")
+            when = _metric_time(event)
+            if key and phase and when:
+                times = phases.setdefault(key, {})
+                times[phase] = min(when, times.get(phase, when))
+        for incident in incidents:
+            incident["panel_status"] = _incident_status(incident)
+            key = _metric_key(incident)
+            if key is not None and key in phases:
+                incident["phase_times"] = {
+                    phase: when.isoformat() for phase, when in phases[key].items()
+                }
         incidents.sort(
             key=lambda item: _text(item.get("updated_at") or item.get("detected_at")),
             reverse=True,
@@ -890,6 +904,7 @@ class CollectorDashboardRepository:
         return {
             "generated_at": utc_now(),
             "source": "central_collector",
+            "deployment_keys": keys,
             "scope": "health_and_fault_monitoring",
             "business_traffic_metrics": False,
             "gateway_metrics": False,
@@ -916,12 +931,12 @@ class CollectorDashboardRepository:
                     if item.get("collection_status") == "unreachable"
                 ),
                 "active_incident_count": sum(
-                    len(item.get("active_incidents", [])) for item in deployments
+                    item.get("status") not in RESOLVED_STATES for item in incidents
                 ),
             },
             "deployments": deployments,
             "incidents": incidents,
-            "fault_metrics": _build_fault_metrics(incident_events, all_incidents),
+            "fault_metrics": _build_fault_metrics(incident_events, incidents, window_days=window_days),
         }
 
     def deployment(self, deployment_key: str) -> dict[str, Any] | None:
@@ -1007,7 +1022,18 @@ def make_handler(
                 self._send_json(200, {"status": "ok", "generated_at": utc_now()})
                 return
             if path == "/api/dashboard":
-                self._send_json(200, repository.dashboard())
+                query = parse_qs(parsed.query)
+                days = query.get("window_days", ["7"])[0]
+                if days not in {"7", "14", "30"}:
+                    self._send_json(400, {"error": "invalid_window_days"})
+                    return
+                self._send_json(
+                    200,
+                    repository.dashboard(
+                        window_days=int(days),
+                        deployment_key=query.get("deployment_key", [""])[0],
+                    ),
+                )
                 return
             if path.startswith("/api/deployments/"):
                 key = path.removeprefix("/api/deployments/")
