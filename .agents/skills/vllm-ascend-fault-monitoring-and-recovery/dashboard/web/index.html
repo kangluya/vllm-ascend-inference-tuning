@@ -61,6 +61,58 @@
         </button>
       </section>
 
+      <section id="deployments" class="panel deployments" aria-labelledby="models-title">
+        <div class="heading">
+          <h2 id="models-title">模型运行状态 <span id="deployment-count" class="note"></span></h2>
+          <div class="filters">
+            <div class="switch" role="group" aria-label="模型展示方式">
+              <button type="button" data-layout="overview" aria-pressed="true">概览</button>
+              <button type="button" data-layout="table" aria-pressed="false">列表</button>
+            </div>
+            <label class="search">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+              <input id="search-input" type="search" aria-label="搜索部署、服务或节点" placeholder="搜索部署、服务或节点" autocomplete="off" />
+            </label>
+            <label class="picker">
+              <select id="status-filter" aria-label="筛选部署状态">
+                <option value="all">全部状态</option><option value="healthy">正常</option><option value="fault">故障</option>
+                <option value="unconfirmed">待确认</option><option value="unknown">未知</option>
+                <option value="attention">需关注</option><option value="no_data">无数据</option>
+              </select>
+            </label>
+          </div>
+        </div>
+        <div id="model-grid"></div>
+        <div class="table-scroll" hidden>
+          <table class="model-table">
+            <thead><tr>
+              <th>模型部署</th><th>状态</th><th>正常服务</th>
+              <th title="每格 1 小时，表示该小时是否有故障事件，不代表连续探针可用率">近 24 小时事件</th>
+              <th>监控心跳</th><th id="period-count">近 7 天故障</th><th>操作</th>
+            </tr></thead>
+            <tbody id="deployment-table-body"></tbody>
+          </table>
+        </div>
+        <div id="deployment-empty" class="empty-state" hidden></div>
+        <footer><span class="key" hidden><i></i>无事件记录<i></i>故障<i></i>待确认</span>
+          <nav id="pages" aria-label="部署列表翻页"></nav>
+        </footer>
+      </section>
+
+      <section id="events" class="panel events" aria-label="故障事件">
+        <div class="heading">
+          <div class="tabs" role="group" aria-label="故障事件视图">
+            <button type="button" data-progress-view="current" aria-pressed="true">当前故障事件 <span id="fault-progress-count">0</span></button>
+            <button type="button" data-progress-view="history" aria-pressed="false">历史事件</button>
+          </div>
+          <div class="event-options">
+            <span class="note" id="event-note" hidden>同一模型展示优先处理事件的进度</span>
+            <button id="toggle-events" class="text-button" type="button" hidden></button>
+          </div>
+        </div>
+        <div id="fault-progress-list"></div>
+      </section>
+
       <section class="charts" aria-label="故障统计">
         <article class="panel chart">
           <div class="heading"><h2>每日故障次数</h2><span id="fault-metric-window" class="note"></span></div>
@@ -79,53 +131,6 @@
           <div id="ranking-chart" class="plot bars ranking"></div>
         </article>
       </section>
-
-      <section id="events" class="panel events" aria-label="故障事件">
-        <div class="heading">
-          <div class="tabs" role="group" aria-label="故障事件视图">
-            <button type="button" data-progress-view="current" aria-pressed="true">当前故障事件 <span id="fault-progress-count">0</span></button>
-            <button type="button" data-progress-view="history" aria-pressed="false">历史事件</button>
-          </div>
-          <div class="event-options">
-            <span class="note" id="event-note" hidden>同一模型展示优先处理事件的进度</span>
-            <button id="toggle-events" class="text-button" type="button" hidden></button>
-          </div>
-        </div>
-        <div id="fault-progress-list"></div>
-      </section>
-
-      <section id="deployments" class="panel deployments" aria-labelledby="models-title">
-        <div class="heading">
-          <h2 id="models-title">模型运行状态 <span id="deployment-count" class="note"></span></h2>
-          <div class="filters">
-            <label class="search">
-              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
-              <input id="search-input" type="search" aria-label="搜索部署、服务或节点" placeholder="搜索部署、服务或节点" autocomplete="off" />
-            </label>
-            <label class="picker">
-              <select id="status-filter" aria-label="筛选部署状态">
-                <option value="all">全部状态</option><option value="healthy">正常</option><option value="fault">故障</option>
-                <option value="unconfirmed">待确认</option><option value="unknown">未知</option>
-                <option value="attention">需关注</option><option value="no_data">无数据</option>
-              </select>
-            </label>
-          </div>
-        </div>
-        <div class="table-scroll">
-          <table class="model-table">
-            <thead><tr>
-              <th>模型部署</th><th>状态</th><th>正常服务</th>
-              <th title="每格 1 小时，表示该小时是否有故障事件，不代表连续探针可用率">近 24 小时事件</th>
-              <th>监控心跳</th><th id="period-count">近 7 天故障</th><th>操作</th>
-            </tr></thead>
-            <tbody id="deployment-table-body"></tbody>
-          </table>
-        </div>
-        <div id="deployment-empty" class="empty-state" hidden></div>
-        <footer><span class="key"><i></i>无事件记录<i></i>故障<i></i>待确认</span>
-          <nav id="pages" aria-label="部署列表翻页"></nav>
-        </footer>
-      </section>
     </main>
 
     <dialog id="detail-modal" aria-labelledby="detail-title">
@@ -133,6 +138,22 @@
         <h2 id="detail-title">部署详情</h2>
         <button class="close" aria-label="关闭" type="button" data-close>×</button>
       </div>
+      <section id="node-browser" aria-label="节点状态" hidden>
+        <div class="matrix-panel">
+          <div id="node-summary"></div>
+          <div id="node-matrix" aria-label="按角色查看节点"></div>
+        </div>
+        <div class="node-directory">
+          <div class="node-toolbar">
+            <div class="switch" role="group" aria-label="节点筛选">
+              <button type="button" data-nodes="issues" aria-pressed="true">异常节点</button>
+              <button type="button" data-nodes="all" aria-pressed="false">全部节点</button>
+            </div>
+            <input type="search" id="node-search" placeholder="搜索节点或服务" aria-label="搜索节点或服务" autocomplete="off">
+          </div>
+          <div id="node-list" aria-label="节点列表"></div>
+        </div>
+      </section>
       <div id="detail-panel"></div>
     </dialog>
     <dialog id="incident-modal" aria-labelledby="incident-modal-title">
@@ -144,7 +165,6 @@
         </div>
         <button id="incident-modal-close" class="close" type="button" aria-label="关闭事件详情" data-close>×</button>
       </div>
-      <div id="related-incidents" hidden></div>
       <div id="incident-modal-content"></div>
     </dialog>
     <script type="module" src="/static/app.js"></script>
