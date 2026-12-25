@@ -198,6 +198,15 @@ class DashboardRepositoryTests(unittest.TestCase):
                     self.assertEqual(payload["summary"]["deployment_count"], 1)
                 with urlopen(f"http://127.0.0.1:{port}/") as response:
                     self.assertIn("故障监测面板", response.read().decode("utf-8"))
+                url = f"http://127.0.0.1:{port}/api/dashboard"
+                with urlopen(url + "?window_days=14&deployment_key=missing") as response:
+                    scoped = json.loads(response.read())
+                    self.assertEqual(scoped["deployment_keys"], ["deployment-1"])
+                    self.assertEqual(scoped["deployments"], [])
+                    self.assertEqual(len(scoped["fault_metrics"]["daily_incidents"]), 14)
+                with self.assertRaises(HTTPError) as invalid:
+                    urlopen(url + "?window_days=999999")
+                self.assertEqual(invalid.exception.code, 400)
             finally:
                 server.shutdown()
                 server.server_close()
@@ -653,6 +662,47 @@ class DashboardRepositoryTests(unittest.TestCase):
                 recovered = store.incident("deployment-1", "incident-recovered")
                 self.assertEqual(active["detected_at"], active_detected_at)
                 self.assertEqual(recovered["recovered_at"], recovered_at)
+            finally:
+                store.close()
+
+    def test_filtered_incidents_keep_independent_timelines_and_buckets(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                now = datetime.now(timezone.utc).replace(microsecond=0)
+                for model in ("ds", "qwen"):
+                    store.ingest_snapshot({
+                        "deployment_key": model, "sequence": 1, "observed_at": now.isoformat(),
+                        "services": [{"service_id": name} for name in ("router", "decode")],
+                    })
+                    for component in ("router", "decode"):
+                        start = now - timedelta(days=9) if component == "decode" else now - timedelta(minutes=10)
+                        stages = [(0, "detected"), (42, "processing"), (90, "processing")]
+                        if component == "decode":
+                            stages.append((180, "recovered"))
+                        for delta, status in stages:
+                            store.ingest_event({
+                                "event_id": f"{model}-{component}-{delta}",
+                                "deployment_key": model, "incident_id": component,
+                                "service": component, "status": status,
+                                "source": "monitor" if status == "detected" else "pi_agent",
+                                "event_type": "incident_detected" if not delta else status,
+                                "occurred_at": (start + timedelta(seconds=delta)).isoformat(),
+                            })
+                repo = CollectorDashboardRepository(store)
+                self.assertEqual(repo.dashboard()["fault_metrics"]["total_detected_count"], 2)
+                scoped = repo.dashboard(window_days=14, deployment_key="ds")
+                self.assertEqual(scoped["deployment_keys"], ["ds", "qwen"])
+                self.assertEqual(scoped["summary"]["deployment_count"], 1)
+                self.assertEqual(scoped["summary"]["active_incident_count"], 1)
+                self.assertEqual({i["deployment_key"] for i in scoped["incidents"]}, {"ds"})
+                self.assertEqual(scoped["incidents"][0]["phase_times"]["processing"],
+                                 (now - timedelta(minutes=10) + timedelta(seconds=42)).isoformat())
+                metrics = scoped["fault_metrics"]
+                items = [i for day in metrics["daily_incidents"] for i in day["incidents"]]
+                self.assertEqual(len(items), 2)
+                self.assertEqual(items[0]["duration_bucket"], 2)
+                self.assertNotIn("duration_bucket", items[1])
             finally:
                 store.close()
 

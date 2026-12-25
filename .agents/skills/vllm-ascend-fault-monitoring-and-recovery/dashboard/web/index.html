@@ -3,178 +3,150 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>故障监测面板</title>
+    <title>BOOM 故障监测面板 · 故障监控与恢复</title>
     <link rel="stylesheet" href="/static/styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <div class="brand-block">
-        <div class="brand-mark" aria-hidden="true">FM</div>
-        <div>
-          <p class="eyebrow">INFERENCE OPERATIONS</p>
-          <h1>故障监测面板</h1>
+      <div class="shell top-inner">
+        <div class="brand">
+          <svg viewBox="0 0 40 32" aria-hidden="true"><path d="M2 17h9l5-14 8 26 5-12h9"/></svg>
+          <b>BOOM</b><h1>故障监控与恢复</h1>
         </div>
-      </div>
-      <div class="topbar-meta">
-        <span class="scope-chip">健康与故障监测</span>
-        <span id="refresh-status" class="muted">等待数据</span>
-        <button id="refresh-button" class="icon-button" type="button" title="立即刷新" aria-label="立即刷新">↻</button>
+        <div class="controls">
+          <span id="source"></span>
+          <button id="refresh-button" type="button" title="立即刷新，每 10 秒自动更新" aria-label="立即刷新">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 4v6h-6M3 20v-6h6M4 9a8.5 8.5 0 0 1 14-3l3 4M20 15a8.5 8.5 0 0 1-14 3l-3-4"/></svg>
+            <span id="refresh-status">正在连接</span>
+          </button>
+          <label class="picker">
+            <select id="scope-filter" aria-label="选择部署"><option value="">全部部署</option></select>
+          </label>
+          <label class="picker period">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M3 10h18M7 3v4m10-4v4"/></svg>
+            <select id="period-filter" aria-label="统计周期" title="统计图按 UTC 自然日汇总，当前故障不受时间筛选限制">
+              <option value="7">近 7 天</option><option value="14">近 14 天</option><option value="30">近 30 天</option>
+            </select>
+          </label>
+        </div>
       </div>
     </header>
 
-    <main class="page-shell">
-      <section class="notice-strip" aria-label="监控范围说明">
-        <span class="notice-dot" aria-hidden="true"></span>
-        <span>故障看板汇聚监控心跳、结构化探针、故障事件和 Agent 诊断恢复记录。</span>
+    <main class="shell">
+      <div id="load-error" role="alert" hidden></div>
+      <section class="panel kpis" aria-label="监控概览">
+        <button type="button" class="kpi ink" data-kpi="deployments" title="按独立 deployment_key 统计">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 10 5-10 5L2 7zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg>
+          <span>监控模型</span><strong id="kpi-deployments">—</strong>
+        </button>
+        <button type="button" class="kpi green" data-kpi="healthy" title="监控状态为正常的部署">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8 12 3 3 5-6"/></svg>
+          <span>运行正常</span><strong id="kpi-healthy">—</strong>
+        </button>
+        <button type="button" class="kpi red" data-kpi="fault" title="存在已确认故障的部署，不代表整个模型服务中断">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4v.1"/></svg>
+          <span>故障模型</span><strong id="kpi-fault">—</strong>
+        </button>
+        <button type="button" class="kpi amber" data-kpi="unknown" title="状态未知、需关注或无数据的部署">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 4a2 2 0 0 1 3.4 0L22 18.5a1.7 1.7 0 0 1-1.5 2.5h-17A1.7 1.7 0 0 1 2 18.5zM12 9v4m0 4v.1"/></svg>
+          <span>待确认</span><strong id="kpi-unknown">—</strong>
+        </button>
+        <button type="button" class="kpi blue" data-kpi="incidents" title="跳转到全部未恢复事件">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
+          <span>未恢复事件</span><strong id="kpi-incidents">—</strong>
+        </button>
+        <button type="button" class="kpi blue" data-kpi="rate" title="所选周期内首次发现且已有恢复时间的事件比例，含观察恢复与降级恢复">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h17M9 15v-3m5 3V8m5 7V4"/></svg>
+          <span>已恢复占比</span><strong id="kpi-rate">—</strong>
+        </button>
       </section>
 
-      <section class="kpi-grid" aria-label="集群摘要">
-        <article class="kpi-card">
-          <span class="kpi-label">监控部署</span>
-          <strong id="kpi-deployments">--</strong>
-          <span class="kpi-caption">已接入中央 Collector</span>
+      <section class="charts" aria-label="故障统计">
+        <article class="panel chart">
+          <div class="heading"><h2>每日故障次数</h2><span id="fault-metric-window" class="note"></span></div>
+          <div id="daily-incident-chart" class="plot" aria-label="按首次发现时间统计，按 UTC 日期汇总"></div>
         </article>
-        <article class="kpi-card status-green">
-          <span class="kpi-label">正常</span>
-          <strong id="kpi-healthy">--</strong>
-          <span class="kpi-caption">当前无已知异常</span>
+        <article class="panel chart">
+          <div class="heading"><h2>恢复时长分布</h2><span id="recovery-metric-summary" class="note"></span></div>
+          <div id="recovery-duration-chart" class="plot bars"></div>
         </article>
-        <article class="kpi-card status-red">
-          <span class="kpi-label">故障</span>
-          <strong id="kpi-fault">--</strong>
-          <span class="kpi-caption">需要 Agent 复核</span>
+        <article class="panel chart">
+          <div class="heading"><h2>故障类型分布</h2><span class="note">按首个故障信号</span></div>
+          <div id="type-chart" class="plot"></div>
         </article>
-        <article class="kpi-card status-amber">
-          <span class="kpi-label">未知</span>
-          <strong id="kpi-unknown">--</strong>
-          <span class="kpi-caption">探测证据不足或超时</span>
-        </article>
-        <article class="kpi-card status-red">
-          <span class="kpi-label">活动事件</span>
-          <strong id="kpi-incidents">--</strong>
-          <span class="kpi-caption">未进入已恢复状态</span>
+        <article class="panel chart">
+          <div class="heading"><h2>模型故障次数 <span class="top-five">TOP 5</span></h2><span id="ranking-scope" class="note"></span></div>
+          <div id="ranking-chart" class="plot bars ranking"></div>
         </article>
       </section>
 
-      <section class="toolbar" aria-label="筛选工具">
-        <div class="search-wrap">
-          <span class="search-icon" aria-hidden="true">⌕</span>
-          <input id="search-input" type="search" placeholder="搜索 deployment、服务、节点" autocomplete="off" />
-        </div>
-        <label class="select-wrap">
-          <span>状态</span>
-          <select id="status-filter">
-            <option value="all">全部</option>
-            <option value="healthy">正常</option>
-            <option value="fault">故障</option>
-            <option value="unknown">未知</option>
-            <option value="no_data">无数据</option>
-            <option value="attention">需关注</option>
-          </select>
-        </label>
-      </section>
-
-      <section class="main-grid">
-        <div class="panel deployment-panel">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">DEPLOYMENTS</p>
-              <h2>部署总览</h2>
-            </div>
-            <span id="deployment-count" class="panel-count">0</span>
+      <section id="events" class="panel events" aria-label="故障事件">
+        <div class="heading">
+          <div class="tabs" role="group" aria-label="故障事件视图">
+            <button type="button" data-progress-view="current" aria-pressed="true">当前故障事件 <span id="fault-progress-count">0</span></button>
+            <button type="button" data-progress-view="history" aria-pressed="false">历史事件</button>
           </div>
-          <div class="table-scroll">
-            <table>
-              <thead>
-                <tr>
-                  <th>部署</th>
-                  <th>状态</th>
-                  <th>服务</th>
-                  <th>监控心跳</th>
-                  <th>活动事件</th>
-                </tr>
-              </thead>
-              <tbody id="deployment-table-body"></tbody>
-            </table>
-          </div>
-          <div id="deployment-empty" class="empty-state hidden">没有匹配的部署</div>
-        </div>
-
-        <aside class="panel incident-panel">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">INCIDENTS</p>
-              <h2>最近事件</h2>
-            </div>
-            <span id="incident-count" class="panel-count">0</span>
-          </div>
-          <div id="incident-list" class="incident-list"></div>
-          <div id="incident-empty" class="empty-state hidden">暂无事件记录</div>
-        </aside>
-      </section>
-
-      <section class="panel fault-progress-panel" aria-labelledby="fault-progress-heading">
-        <div class="panel-heading">
-          <div>
-            <p id="fault-progress-eyebrow" class="eyebrow">ACTIVE INCIDENTS</p>
-            <h2 id="fault-progress-heading">当前故障进度</h2>
-          </div>
-          <div class="progress-panel-actions">
-            <div class="segmented-control" role="tablist" aria-label="故障事件视图">
-              <button class="segment-button" type="button" data-progress-view="current" aria-pressed="true">当前故障</button>
-              <button class="segment-button" type="button" data-progress-view="history" aria-pressed="false">历史事件</button>
-            </div>
-            <span id="fault-progress-count" class="panel-count">0</span>
+          <div class="event-options">
+            <span class="note" id="event-note" hidden>同一模型展示优先处理事件的进度</span>
+            <button id="toggle-events" class="text-button" type="button" hidden></button>
           </div>
         </div>
-        <div id="fault-progress-list" class="fault-progress-list"></div>
-        <div id="fault-progress-empty" class="empty-state hidden">当前没有活动故障事件</div>
+        <div id="fault-progress-list"></div>
       </section>
 
-      <section id="detail-panel" class="panel detail-panel" aria-live="polite">
-        <div class="empty-state">等待选择部署</div>
-      </section>
-
-      <section class="metrics-grid" aria-label="故障统计">
-        <article class="panel metric-panel">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">FAULT TREND</p>
-              <h2>每日故障次数</h2>
-            </div>
-            <span id="fault-metric-window" class="panel-count">近 7 天共 0 起</span>
+      <section id="deployments" class="panel deployments" aria-labelledby="models-title">
+        <div class="heading">
+          <h2 id="models-title">模型运行状态 <span id="deployment-count" class="note"></span></h2>
+          <div class="filters">
+            <label class="search">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+              <input id="search-input" type="search" aria-label="搜索部署、服务或节点" placeholder="搜索部署、服务或节点" autocomplete="off" />
+            </label>
+            <label class="picker">
+              <select id="status-filter" aria-label="筛选部署状态">
+                <option value="all">全部状态</option><option value="healthy">正常</option><option value="fault">故障</option>
+                <option value="unconfirmed">待确认</option><option value="unknown">未知</option>
+                <option value="attention">需关注</option><option value="no_data">无数据</option>
+              </select>
+            </label>
           </div>
-          <div id="daily-incident-chart" class="metric-chart"></div>
-        </article>
-        <article class="panel metric-panel">
-          <div class="panel-heading">
-            <div>
-              <p class="eyebrow">RECOVERY TIME</p>
-              <h2>故障恢复时长</h2>
-            </div>
-            <span id="recovery-metric-summary" class="panel-count">暂无样本</span>
-          </div>
-          <div id="recovery-duration-chart" class="metric-chart"></div>
-        </article>
-      </section>
-
-    <div id="incident-modal" class="incident-modal hidden" role="dialog" aria-modal="true" aria-labelledby="incident-modal-title" aria-hidden="true">
-      <div class="incident-modal-backdrop" data-close-incident="true"></div>
-      <section class="incident-modal-card">
-        <div class="incident-modal-header">
-          <div>
-            <p class="eyebrow">INCIDENT DETAIL</p>
-            <h2 id="incident-modal-title">故障事件详情</h2>
-            <div id="incident-modal-context" class="incident-modal-context"></div>
-            <div id="incident-modal-signals" class="incident-modal-signals hidden"></div>
-          </div>
-          <button id="incident-modal-close" class="icon-button" type="button" title="关闭事件详情" aria-label="关闭事件详情">×</button>
         </div>
-        <div id="incident-modal-content" class="incident-modal-content"></div>
+        <div class="table-scroll">
+          <table class="model-table">
+            <thead><tr>
+              <th>模型部署</th><th>状态</th><th>正常服务</th>
+              <th title="每格 1 小时，表示该小时是否有故障事件，不代表连续探针可用率">近 24 小时事件</th>
+              <th>监控心跳</th><th id="period-count">近 7 天故障</th><th>操作</th>
+            </tr></thead>
+            <tbody id="deployment-table-body"></tbody>
+          </table>
+        </div>
+        <div id="deployment-empty" class="empty-state" hidden></div>
+        <footer><span class="key"><i></i>无事件记录<i></i>故障<i></i>待确认</span>
+          <nav id="pages" aria-label="部署列表翻页"></nav>
+        </footer>
       </section>
-    </div>
     </main>
 
+    <dialog id="detail-modal" aria-labelledby="detail-title">
+      <div class="modal-header">
+        <h2 id="detail-title">部署详情</h2>
+        <button class="close" aria-label="关闭" type="button" data-close>×</button>
+      </div>
+      <div id="detail-panel"></div>
+    </dialog>
+    <dialog id="incident-modal" aria-labelledby="incident-modal-title">
+      <div class="modal-header">
+        <div>
+          <h2 id="incident-modal-title">故障事件详情</h2>
+          <div id="incident-modal-context" class="detail-meta"></div>
+          <div id="incident-modal-signals" class="detail-meta"></div>
+        </div>
+        <button id="incident-modal-close" class="close" type="button" aria-label="关闭事件详情" data-close>×</button>
+      </div>
+      <div id="related-incidents" hidden></div>
+      <div id="incident-modal-content"></div>
+    </dialog>
     <script type="module" src="/static/app.js"></script>
   </body>
 </html>
