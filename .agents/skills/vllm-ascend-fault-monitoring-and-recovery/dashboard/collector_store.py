@@ -36,6 +36,23 @@ def utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _parse_event_time(value: Any) -> datetime | None:
+    """Parse an event timestamp and normalize it to UTC for comparisons."""
+
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
 def _json(value: Mapping[str, Any]) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
 
@@ -144,19 +161,72 @@ def _coalesce_timeline(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _newer_or_equal(incoming: Mapping[str, Any], current: Mapping[str, Any]) -> bool:
-    incoming_time = str(
+    incoming_raw = str(
         incoming.get("updated_at")
         or incoming.get("occurred_at")
         or incoming.get("detected_at")
         or ""
     )
-    current_time = str(
+    current_raw = str(
         current.get("updated_at")
         or current.get("occurred_at")
         or current.get("detected_at")
         or ""
     )
-    return not current_time or incoming_time >= current_time
+    current_time = _parse_event_time(current_raw)
+    incoming_time = _parse_event_time(incoming_raw)
+    if current_time is None:
+        return True
+    if incoming_time is None:
+        return not current_raw or incoming_raw >= current_raw
+    return incoming_time >= current_time
+
+
+def _incident_update_from_event(
+    payload: Mapping[str, Any], current_incident: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Build the materialized incident update represented by one event."""
+
+    deployment_key = str(payload.get("deployment_key") or "")
+    incident_id = str(payload.get("incident_id") or "")
+    source = str(payload.get("source") or "")
+    event_type = str(payload.get("event_type") or "")
+    status = str(payload.get("status") or "") or None
+    occurred_at = str(payload.get("occurred_at") or utc_now())
+    incoming: dict[str, Any] = {
+        "incident_id": incident_id,
+        "deployment_key": deployment_key,
+        "updated_at": occurred_at,
+        "last_event_type": event_type,
+        "last_event_source": source,
+    }
+    for field in (
+        "status",
+        "service",
+        "node",
+        "recovery_group",
+        "affected_services",
+        "signals",
+        "summary",
+        "diagnosis",
+        "recovery_plan",
+        "recovery",
+        "validation",
+        "evidence",
+    ):
+        if payload.get(field) is not None:
+            incoming[field] = payload[field]
+    if source == "monitor" and status is not None:
+        incoming["monitor_status"] = status
+    if event_type == "incident_detected" and not current_incident.get("detected_at"):
+        incoming["detected_at"] = occurred_at
+    elif event_type in {"recovered_observed", "recovered"} and not current_incident.get(
+        "recovered_at"
+    ):
+        incoming["recovered_at"] = occurred_at
+    if source in {"pi_agent", "user"} and status is not None:
+        incoming["agent_status"] = status
+    return incoming
 
 
 def _merge_incident(
@@ -201,6 +271,7 @@ class SQLiteCollectorStore:
             str(self.path), check_same_thread=False, timeout=10
         )
         self._connection.row_factory = sqlite3.Row
+        self._materialized_reconciled = False
         with self._lock:
             self._connection.execute("PRAGMA journal_mode=WAL")
             self._connection.execute("PRAGMA foreign_keys=ON")
@@ -510,33 +581,10 @@ class SQLiteCollectorStore:
             )
             duplicate = cursor.rowcount == 0
             if not duplicate:
-                incoming = {
-                    "incident_id": incident_id,
-                    "deployment_key": deployment_key,
-                    "updated_at": occurred_at,
-                    "last_event_type": event_type,
-                    "last_event_source": source,
-                }
-                for field in (
-                    "status",
-                    "service",
-                    "node",
-                    "recovery_group",
-                    "affected_services",
-                    "signals",
-                    "summary",
-                    "diagnosis",
-                    "recovery_plan",
-                    "recovery",
-                    "validation",
-                    "evidence",
-                ):
-                    if payload.get(field) is not None:
-                        incoming[field] = payload[field]
-                if source == "monitor" and status is not None:
-                    incoming["monitor_status"] = status
-                if source in {"pi_agent", "user"} and status is not None:
-                    incoming["agent_status"] = status
+                current_incident = self._current_incident(
+                    deployment_key, incident_id
+                )
+                incoming = _incident_update_from_event(payload, current_incident)
                 self._upsert_incident(deployment_key, incoming)
                 self._connection.commit()
         return {
@@ -546,6 +594,47 @@ class SQLiteCollectorStore:
             "incident_id": incident_id,
             "event_key": key,
         }
+
+    def _reconcile_materialized_incidents(self) -> None:
+        """Repair summaries left stale by older timezone-unaware merges."""
+
+        if self._materialized_reconciled:
+            return
+        with self._lock:
+            if self._materialized_reconciled:
+                return
+            rows = self._connection.execute(
+                """
+                SELECT deployment_key, incident_id, occurred_at, received_at,
+                       payload_json
+                FROM incident_events
+                ORDER BY received_at
+                """
+            ).fetchall()
+            grouped: dict[tuple[str, str], list[tuple[dict[str, Any], str, str]]] = {}
+            for row in rows:
+                payload = json.loads(row["payload_json"])
+                key = (row["deployment_key"], row["incident_id"])
+                grouped.setdefault(key, []).append(
+                    (payload, str(row["occurred_at"]), str(row["received_at"]))
+                )
+
+            for (deployment_key, incident_id), events in grouped.items():
+                events.sort(
+                    key=lambda item: (
+                        0,
+                        _parse_event_time(item[1])
+                        if _parse_event_time(item[1]) is not None
+                        else datetime.min.replace(tzinfo=timezone.utc),
+                        item[2],
+                    )
+                )
+                for payload, _, _ in events:
+                    current = self._current_incident(deployment_key, incident_id)
+                    incoming = _incident_update_from_event(payload, current)
+                    self._upsert_incident(deployment_key, incoming)
+            self._connection.commit()
+            self._materialized_reconciled = True
 
     def snapshots(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -563,6 +652,7 @@ class SQLiteCollectorStore:
         return items
 
     def incidents(self, deployment_key: str | None = None) -> list[dict[str, Any]]:
+        self._reconcile_materialized_incidents()
         query = "SELECT payload_json FROM incidents"
         parameters: tuple[Any, ...] = ()
         if deployment_key is not None:
@@ -573,9 +663,23 @@ class SQLiteCollectorStore:
             rows = self._connection.execute(query, parameters).fetchall()
         return [json.loads(row["payload_json"]) for row in rows]
 
+    def incident_events(
+        self, deployment_key: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT payload_json FROM incident_events"
+        parameters: tuple[Any, ...] = ()
+        if deployment_key is not None:
+            query += " WHERE deployment_key = ?"
+            parameters = (deployment_key,)
+        query += " ORDER BY occurred_at, received_at"
+        with self._lock:
+            rows = self._connection.execute(query, parameters).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
+
     def incident(
         self, deployment_key: str, incident_id: str
     ) -> dict[str, Any] | None:
+        self._reconcile_materialized_incidents()
         deployment_key = _identifier(deployment_key, "deployment_key")
         incident_id = _identifier(incident_id, "incident_id")
         with self._lock:

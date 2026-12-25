@@ -340,9 +340,8 @@ async function handleFaultEvent(
 			},
 			{
 				triggerTurn: true,
-				// steer：会话进行中到达的事件注入当前轮（下一条助手消息边界进入，逐条注入），
-				// 避免逐事件各开一轮对话；会话空闲时 triggerTurn 直接开新轮。
-				deliverAs: "steer",
+				// followUp：当前 Agent 轮次结束后，由 Pi 内置队列继续投递。
+				deliverAs: "followUp",
 			},
 		);
 		delivered.add(deliveryKey);

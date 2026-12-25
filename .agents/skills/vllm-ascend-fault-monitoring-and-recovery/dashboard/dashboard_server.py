@@ -13,7 +13,7 @@ import json
 import logging
 import mimetypes
 import os
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping
@@ -29,6 +29,13 @@ RESOLVED_STATES = {"recovered", "recovered_degraded", "recovered_observed"}
 UNKNOWN_SIGNALS = {"probe_execution_error"}
 STATIC_ROOT = Path(__file__).with_name("web")
 MAX_INGEST_BODY_BYTES = 2 * 1024 * 1024
+RECOVERY_DURATION_BUCKETS = (
+    ("< 1 分钟", 60),
+    ("1 - 3 分钟", 180),
+    ("3 - 5 分钟", 300),
+    ("5 - 10 分钟", 600),
+    (">= 10 分钟", None),
+)
 
 
 def utc_now() -> str:
@@ -108,6 +115,168 @@ def _incident_status(item: Mapping[str, Any]) -> str:
     if signals and signals.issubset(UNKNOWN_SIGNALS):
         return "unknown"
     return "fault"
+
+
+def _metric_key(item: Mapping[str, Any]) -> tuple[str, str] | None:
+    deployment_key = _text(item.get("deployment_key"))
+    incident_id = _text(item.get("incident_id"))
+    if not deployment_key or not incident_id:
+        return None
+    return deployment_key, incident_id
+
+
+def _metric_time(item: Mapping[str, Any]) -> datetime | None:
+    value = (
+        item.get("occurred_at")
+        or item.get("detected_at")
+        or item.get("recovered_at")
+        or item.get("updated_at")
+    )
+    parsed = _parse_time(value)
+    if parsed is None:
+        return None
+    return parsed.replace(tzinfo=parsed.tzinfo or timezone.utc).astimezone(timezone.utc)
+
+
+def _build_fault_metrics(
+    events: list[Mapping[str, Any]],
+    incidents: list[Mapping[str, Any]],
+    *,
+    window_days: int = 7,
+) -> dict[str, Any]:
+    """Build dashboard metrics from incident lifecycle timestamps.
+
+    A deployment can emit many observations for one incident. Metrics therefore
+    use the first detection and first recovery timestamp for each incident key,
+    rather than counting every monitor update.
+    """
+
+    now = datetime.now(timezone.utc)
+    first_day = now.date() - timedelta(days=window_days - 1)
+    daily = {
+        first_day + timedelta(days=index): 0 for index in range(window_days)
+    }
+    detected: dict[tuple[str, str], datetime] = {}
+    recovered: dict[tuple[str, str], datetime] = {}
+    metadata: dict[tuple[str, str], dict[str, Any]] = {}
+
+    for event in events:
+        key = _metric_key(event)
+        timestamp = _metric_time(event)
+        if key is None or timestamp is None:
+            continue
+        item = metadata.setdefault(
+            key,
+            {"deployment_key": key[0], "incident_id": key[1]},
+        )
+        for field in ("service", "node"):
+            value = _text(event.get(field))
+            if value and not item.get(field):
+                item[field] = value
+        event_type = _text(event.get("event_type"))
+        if event_type == "incident_detected":
+            detected[key] = min(timestamp, detected.get(key, timestamp))
+        elif event_type in {"recovered_observed", "recovered"}:
+            recovered[key] = min(timestamp, recovered.get(key, timestamp))
+
+    # Files mode and older collector records may only contain the incident
+    # summary. Use its lifecycle fields as a fallback, without counting status
+    # update timestamps as new failures.
+    for incident in incidents:
+        key = _metric_key(incident)
+        if key is None:
+            continue
+        item = metadata.setdefault(
+            key,
+            {"deployment_key": key[0], "incident_id": key[1]},
+        )
+        for field in ("service", "node"):
+            value = _text(incident.get(field))
+            if value and not item.get(field):
+                item[field] = value
+        detected_at = _parse_time(incident.get("detected_at"))
+        if detected_at is not None:
+            detected_at = detected_at.replace(
+                tzinfo=detected_at.tzinfo or timezone.utc
+            ).astimezone(timezone.utc)
+            detected[key] = min(detected_at, detected.get(key, detected_at))
+        if _text(incident.get("status")) in RESOLVED_STATES:
+            recovered_at = _parse_time(
+                incident.get("recovered_at") or incident.get("updated_at")
+            )
+            if recovered_at is not None:
+                recovered_at = recovered_at.replace(
+                    tzinfo=recovered_at.tzinfo or timezone.utc
+                ).astimezone(timezone.utc)
+                recovered[key] = min(
+                    recovered_at, recovered.get(key, recovered_at)
+                )
+
+    detected_in_window = {
+        key: value for key, value in detected.items() if value.date() >= first_day
+    }
+    daily_items: dict[date, list[dict[str, Any]]] = {
+        item_date: [] for item_date in daily
+    }
+    for key, timestamp in detected_in_window.items():
+        if timestamp.date() in daily:
+            daily[timestamp.date()] += 1
+            daily_items[timestamp.date()].append(
+                dict(
+                    metadata.get(
+                        key,
+                        {"deployment_key": key[0], "incident_id": key[1]},
+                    )
+                )
+            )
+
+    recovered_in_window = {
+        key: value
+        for key, value in recovered.items()
+        if key in detected_in_window
+    }
+    durations = [
+        max(0.0, (recovered_at - detected_in_window[key]).total_seconds())
+        for key, recovered_at in recovered_in_window.items()
+    ]
+    bucket_counts = {label: 0 for label, _ in RECOVERY_DURATION_BUCKETS}
+    for duration in durations:
+        for label, upper_bound in RECOVERY_DURATION_BUCKETS:
+            if upper_bound is None or duration < upper_bound:
+                bucket_counts[label] += 1
+                break
+
+    average = sum(durations) / len(durations) if durations else None
+    return {
+        "window_days": window_days,
+        "total_detected_count": len(detected_in_window),
+        "daily_incidents": [
+            {
+                "date": item_date.isoformat(),
+                "count": daily[item_date],
+                "incidents": sorted(
+                    daily_items[item_date],
+                    key=lambda item: (
+                        _text(item.get("service")),
+                        _text(item.get("node")),
+                        _text(item.get("incident_id")),
+                    ),
+                ),
+            }
+            for item_date in sorted(daily)
+        ],
+        "recovery_duration_buckets": [
+            {"label": label, "count": bucket_counts[label]}
+            for label, _ in RECOVERY_DURATION_BUCKETS
+        ],
+        "recovered_count": len(recovered_in_window),
+        "unrecovered_count": max(
+            0, len(detected_in_window) - len(recovered_in_window)
+        ),
+        "recovery_sample_count": len(durations),
+        "average_duration_seconds": round(average, 1) if average is not None else None,
+        "recovery_duration_basis": "recovered_observed_or_recovered",
+    }
 
 
 def _safe_service_config(service: Mapping[str, Any]) -> dict[str, Any]:
@@ -472,6 +641,7 @@ class DashboardRepository:
             },
             "deployments": deployments,
             "incidents": incidents,
+            "fault_metrics": _build_fault_metrics([], incidents),
         }
 
     def deployment(self, deployment_key: str) -> dict[str, Any] | None:
@@ -706,6 +876,8 @@ class CollectorDashboardRepository:
 
     def dashboard(self) -> dict[str, Any]:
         deployments = self.snapshots()
+        all_incidents = self.store.incidents()
+        incident_events = self.store.incident_events()
         incidents = [
             {**item, "deployment_key": deployment["deployment_key"]}
             for deployment in deployments
@@ -749,6 +921,7 @@ class CollectorDashboardRepository:
             },
             "deployments": deployments,
             "incidents": incidents,
+            "fault_metrics": _build_fault_metrics(incident_events, all_incidents),
         }
 
     def deployment(self, deployment_key: str) -> dict[str, Any] | None:

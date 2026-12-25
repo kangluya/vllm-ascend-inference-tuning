@@ -8,6 +8,7 @@ const state = {
   incidentModalReturnFocus: null,
   search: "",
   status: "all",
+  progressView: "current",
   loading: false,
 };
 
@@ -59,6 +60,20 @@ const EVENT_TYPE_LABELS = {
   recovered_observed: "观察到服务恢复",
 };
 
+const RESOLVED_INCIDENT_STATES = [
+  "recovered",
+  "recovered_degraded",
+  "recovered_observed",
+];
+
+const INCIDENT_PROGRESS_STEPS = [
+  { key: "detected", label: "检测到故障" },
+  { key: "diagnosis", label: "Agent 复核" },
+  { key: "recovery", label: "恢复处理" },
+  { key: "validation", label: "恢复验收" },
+  { key: "confirmed", label: "恢复确认" },
+];
+
 function escapeHtml(value) {
   return String(value ?? "")
     .replaceAll("&", "&amp;")
@@ -87,6 +102,220 @@ function formatAge(seconds) {
   if (seconds < 60) return `${Math.round(seconds)} 秒前`;
   if (seconds < 3600) return `${Math.floor(seconds / 60)} 分钟前`;
   return `${Math.floor(seconds / 3600)} 小时前`;
+}
+
+function formatDuration(seconds) {
+  if (seconds == null || Number.isNaN(Number(seconds))) return "持续时间未知";
+  const value = Math.max(0, Math.floor(Number(seconds)));
+  if (value < 60) return "不足 1 分钟";
+  const minutes = Math.floor(value / 60);
+  if (minutes < 60) return `持续 ${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  const remainder = minutes % 60;
+  return remainder ? `持续 ${hours} 小时 ${remainder} 分钟` : `持续 ${hours} 小时`;
+}
+
+function incidentCurrentStatus(incident) {
+  const agentStatus = incident?.agent_status;
+  if (["recovered", "recovered_degraded"].includes(agentStatus)) {
+    return agentStatus;
+  }
+  if (
+    incident?.status === "recovered_observed"
+    || incident?.monitor_status === "recovered_observed"
+  ) {
+    return "validating";
+  }
+  return agentStatus || incident?.status || incident?.monitor_status || "detected";
+}
+
+function incidentIsResolved(incident) {
+  const status = incident?.status || incident?.panel_status;
+  if (RESOLVED_INCIDENT_STATES.includes(status)) return true;
+  return incident?.monitor_status === "recovered_observed"
+    && !["detected", "fault", "unknown"].includes(status);
+}
+
+function incidentProgressIndex(incident) {
+  const status = incidentCurrentStatus(incident);
+  if (["recovered", "recovered_degraded"].includes(status)) return 4;
+  if (status === "validating") return 3;
+  if (["recovering"].includes(status)) return 2;
+  if (["processing", "waiting_for_user"].includes(status)) return 1;
+  return 0;
+}
+
+function incidentDurationSeconds(incident) {
+  const started = Date.parse(incident?.detected_at || incident?.created_at || "");
+  if (Number.isNaN(started)) return null;
+  return Math.max(0, (Date.now() - started) / 1000);
+}
+
+function renderFaultProgress() {
+  const allIncidents = state.data?.incidents || [];
+  const history = state.progressView === "history";
+  const incidents = (history
+    ? allIncidents
+    : allIncidents.filter((incident) => !incidentIsResolved(incident)))
+    .slice(0, 20);
+  const list = document.querySelector("#fault-progress-list");
+  const empty = document.querySelector("#fault-progress-empty");
+  const count = document.querySelector("#fault-progress-count");
+  const eyebrow = document.querySelector("#fault-progress-eyebrow");
+  const heading = document.querySelector("#fault-progress-heading");
+  eyebrow.textContent = history ? "INCIDENT HISTORY" : "ACTIVE INCIDENTS";
+  heading.textContent = history ? "历史故障事件" : "当前故障进度";
+  count.textContent = incidents.length;
+  empty.classList.toggle("hidden", incidents.length > 0);
+  list.innerHTML = incidents.map((incident) => history
+    ? renderHistoricalIncident(incident)
+    : renderActiveIncidentProgress(incident)
+  ).join("");
+  list.querySelectorAll("[data-progress-deployment]").forEach((button) => {
+    button.addEventListener("click", () => {
+      openIncidentModal(button.dataset.progressDeployment, button.dataset.progressIncident || null, button);
+    });
+  });
+}
+
+function renderActiveIncidentProgress(incident) {
+    const deployment = deploymentForIncident(incident);
+    const status = incidentCurrentStatus(incident);
+    const currentIndex = incidentProgressIndex(incident);
+    const node = incidentNodeName(deployment, incident);
+    const observedRecovery = incident.status === "recovered_observed"
+      || incident.monitor_status === "recovered_observed";
+    const recoveryWaitStarted = Date.parse(incident?.recovered_at || incident?.updated_at || "");
+    const recoveryWaitSeconds = Number.isNaN(recoveryWaitStarted)
+      ? null
+      : Math.max(0, (Date.now() - recoveryWaitStarted) / 1000);
+    const durationLabel = observedRecovery
+      ? `已观察恢复 · 待验收 ${formatDuration(recoveryWaitSeconds).replace("持续 ", "")}`
+      : formatDuration(incidentDurationSeconds(incident));
+    const steps = INCIDENT_PROGRESS_STEPS.map((step, index) => {
+      const stepClass = index < currentIndex ? "complete" : index === currentIndex ? "active" : "";
+      return `<div class="progress-step ${stepClass}">
+        <span class="progress-dot" aria-hidden="true"></span>
+        <span>${escapeHtml(step.label)}</span>
+      </div>`;
+    }).join("");
+    return `<article class="fault-progress-item">
+      <div class="fault-progress-head">
+        <div>
+          <div class="fault-progress-name">${escapeHtml(incidentServiceName(incident))}</div>
+          <div class="fault-progress-meta">${escapeHtml(incident.deployment_key || "未命名部署")}${node ? ` · ${escapeHtml(node)}` : ""} · ${escapeHtml(durationLabel)}</div>
+        </div>
+        <div>${statusBadge(status)}</div>
+        <div class="fault-progress-actions"><button class="detail-button" type="button" data-progress-deployment="${escapeHtml(incident.deployment_key || "")}" data-progress-incident="${escapeHtml(incident.incident_id || "")}">详情</button></div>
+      </div>
+      <div class="progress-track" aria-label="${escapeHtml(incidentServiceName(incident))} 故障处理进度">${steps}</div>
+    </article>`;
+}
+
+function renderHistoricalIncident(incident) {
+  const deployment = deploymentForIncident(incident);
+  const node = incidentNodeName(deployment, incident);
+  const status = incidentIsResolved(incident)
+    ? (incident.status === "recovered"
+      || incident.status === "recovered_degraded"
+      || incident.status === "recovered_observed"
+      ? incident.status
+      : "recovered_observed")
+    : incident.status || incident.panel_status || incident.monitor_status || "detected";
+  const signals = incidentSignals(incident);
+  return `<article class="history-incident-item">
+    <div class="history-incident-main">
+      <div>
+        <div class="fault-progress-name">${escapeHtml(incidentServiceName(incident))}</div>
+        <div class="fault-progress-meta">${escapeHtml(incident.deployment_key || "未命名部署")}${node ? ` · ${escapeHtml(node)}` : ""} · ${escapeHtml(formatTime(incident.updated_at || incident.detected_at))}</div>
+      </div>
+      <div>${statusBadge(status)}</div>
+      <div class="fault-progress-actions"><button class="detail-button" type="button" data-progress-deployment="${escapeHtml(incident.deployment_key || "")}" data-progress-incident="${escapeHtml(incident.incident_id || "")}">详情</button></div>
+    </div>
+    <div class="history-incident-signals">${signals.length ? `故障信号：${signalTags(signals, status === "unknown")}` : "暂无故障信号"}</div>
+  </article>`;
+}
+
+function shortDate(value) {
+  const date = new Date(`${value}T00:00:00Z`);
+  if (Number.isNaN(date.getTime())) return value;
+  return new Intl.DateTimeFormat("zh-CN", { month: "2-digit", day: "2-digit" }).format(date);
+}
+
+function renderMetricRows(target, rows, variant = "") {
+  if (!rows.length) {
+    target.innerHTML = `<div class="metric-empty">暂无完整生命周期数据</div>`;
+    return;
+  }
+  const max = Math.max(1, ...rows.map((row) => Number(row.count) || 0));
+  target.innerHTML = rows.map((row) => {
+    const count = Number(row.count) || 0;
+    const label = row.date ? shortDate(row.date) : row.label;
+    return `<div class="metric-row">
+      <span class="metric-label">${escapeHtml(label)}</span>
+      <span class="metric-track"><span class="metric-fill ${variant}" style="width: ${(count / max) * 100}%"></span></span>
+      <strong class="metric-value">${count}</strong>
+    </div>`;
+  }).join("");
+}
+
+function renderDailyIncidentRows(target, rows) {
+  if (!rows.length) {
+    target.innerHTML = `<div class="metric-empty">暂无完整生命周期数据</div>`;
+    return;
+  }
+  const max = Math.max(1, ...rows.map((row) => Number(row.count) || 0));
+  target.innerHTML = rows.map((row) => {
+    const count = Number(row.count) || 0;
+    const incidents = Array.isArray(row.incidents) ? row.incidents : [];
+    const incidentLinks = incidents.map((incident) => {
+      const name = incident.service || incident.incident_id || "未命名服务";
+      const context = [name, incident.node].filter(Boolean).join(" · ");
+      return `<button class="metric-incident-link" type="button" data-metric-deployment="${escapeHtml(incident.deployment_key || "")}" data-metric-incident="${escapeHtml(incident.incident_id || "")}">${escapeHtml(context)}</button>`;
+    }).join("");
+    return `<div class="metric-day-row">
+      <div class="metric-row">
+        <span class="metric-label">${escapeHtml(shortDate(row.date))}</span>
+        <span class="metric-track"><span class="metric-fill" style="width: ${(count / max) * 100}%"></span></span>
+        <strong class="metric-value">${count}</strong>
+      </div>
+      ${count ? `<div class="metric-incident-list">${incidentLinks || `<span class="metric-incident-empty">未提供实例信息</span>`}</div>` : ""}
+    </div>`;
+  }).join("");
+  target.querySelectorAll("[data-metric-deployment]").forEach((button) => {
+    button.addEventListener("click", () => {
+      openIncidentModal(button.dataset.metricDeployment, button.dataset.metricIncident || null, button);
+    });
+  });
+}
+
+function renderMetrics() {
+  const metrics = state.data?.fault_metrics || {};
+  const daily = Array.isArray(metrics.daily_incidents) ? metrics.daily_incidents : [];
+  const buckets = Array.isArray(metrics.recovery_duration_buckets) ? metrics.recovery_duration_buckets : [];
+  const totalDetected = Number(metrics.total_detected_count) || 0;
+  document.querySelector("#fault-metric-window").textContent = metrics.window_days
+    ? `近 ${metrics.window_days} 天共 ${totalDetected} 起`
+    : "暂无窗口";
+  renderDailyIncidentRows(document.querySelector("#daily-incident-chart"), daily);
+  renderMetricRows(document.querySelector("#recovery-duration-chart"), buckets, "recovery");
+  const recovered = Number(metrics.recovered_count) || 0;
+  const unrecovered = Number(metrics.unrecovered_count) || 0;
+  const average = metrics.average_duration_seconds == null
+    ? "暂无平均时长"
+    : `平均 ${formatDuration(metrics.average_duration_seconds).replace("持续 ", "")}`;
+  document.querySelector("#recovery-metric-summary").textContent = recovered ? `已恢复 ${recovered} 起` : "暂无样本";
+  const dailyChart = document.querySelector("#daily-incident-chart");
+  if (daily.length && dailyChart.firstElementChild) {
+    dailyChart.insertAdjacentHTML(
+      "afterbegin",
+      `<div class="metric-summary">按首次检测时间统计，重复状态更新不重复计数</div>`,
+    );
+  }
+  const recoveryChart = document.querySelector("#recovery-duration-chart");
+  if (buckets.length && recoveryChart.firstElementChild) {
+    recoveryChart.insertAdjacentHTML("afterbegin", `<div class="metric-summary">${escapeHtml(average)}${unrecovered ? ` · ${escapeHtml(unrecovered)} 起未恢复` : ""}</div>`);
+  }
 }
 
 function statusBadge(status) {
@@ -229,7 +458,7 @@ function renderDeployments() {
 
 function renderIncidents() {
   const incidents = (state.data?.incidents || []).filter((incident) => {
-    if (["recovered", "recovered_degraded", "recovered_observed"].includes(incident.status)) return false;
+    if (RESOLVED_INCIDENT_STATES.includes(incident.status)) return false;
     if (!state.data?.deployments?.some((deployment) => deploymentMatches(deployment))) return true;
     const matchingDeployment = state.data.deployments.find((deployment) => deployment.deployment_key === incident.deployment_key);
     return matchingDeployment ? deploymentMatches(matchingDeployment) : true;
@@ -521,6 +750,8 @@ function render() {
   renderSummary();
   renderDeployments();
   renderIncidents();
+  renderFaultProgress();
+  renderMetrics();
   renderDetail();
   renderIncidentModal();
 }
@@ -559,6 +790,16 @@ document.querySelector("#search-input").addEventListener("input", (event) => {
 document.querySelector("#status-filter").addEventListener("change", (event) => {
   state.status = event.target.value;
   render();
+});
+
+document.querySelectorAll("[data-progress-view]").forEach((button) => {
+  button.addEventListener("click", () => {
+    state.progressView = button.dataset.progressView;
+    document.querySelectorAll("[data-progress-view]").forEach((item) => {
+      item.setAttribute("aria-pressed", String(item.dataset.progressView === state.progressView));
+    });
+    renderFaultProgress();
+  });
 });
 
 document.querySelector("#incident-modal-close").addEventListener("click", closeIncidentModal);

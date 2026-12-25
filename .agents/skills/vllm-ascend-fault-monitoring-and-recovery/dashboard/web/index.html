@@ -113,8 +113,49 @@
         </aside>
       </section>
 
+      <section class="panel fault-progress-panel" aria-labelledby="fault-progress-heading">
+        <div class="panel-heading">
+          <div>
+            <p id="fault-progress-eyebrow" class="eyebrow">ACTIVE INCIDENTS</p>
+            <h2 id="fault-progress-heading">当前故障进度</h2>
+          </div>
+          <div class="progress-panel-actions">
+            <div class="segmented-control" role="tablist" aria-label="故障事件视图">
+              <button class="segment-button" type="button" data-progress-view="current" aria-pressed="true">当前故障</button>
+              <button class="segment-button" type="button" data-progress-view="history" aria-pressed="false">历史事件</button>
+            </div>
+            <span id="fault-progress-count" class="panel-count">0</span>
+          </div>
+        </div>
+        <div id="fault-progress-list" class="fault-progress-list"></div>
+        <div id="fault-progress-empty" class="empty-state hidden">当前没有活动故障事件</div>
+      </section>
+
       <section id="detail-panel" class="panel detail-panel" aria-live="polite">
         <div class="empty-state">等待选择部署</div>
+      </section>
+
+      <section class="metrics-grid" aria-label="故障统计">
+        <article class="panel metric-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">FAULT TREND</p>
+              <h2>每日故障次数</h2>
+            </div>
+            <span id="fault-metric-window" class="panel-count">近 7 天共 0 起</span>
+          </div>
+          <div id="daily-incident-chart" class="metric-chart"></div>
+        </article>
+        <article class="panel metric-panel">
+          <div class="panel-heading">
+            <div>
+              <p class="eyebrow">RECOVERY TIME</p>
+              <h2>故障恢复时长</h2>
+            </div>
+            <span id="recovery-metric-summary" class="panel-count">暂无样本</span>
+          </div>
+          <div id="recovery-duration-chart" class="metric-chart"></div>
+        </article>
       </section>
 
     <div id="incident-modal" class="incident-modal hidden" role="dialog" aria-modal="true" aria-labelledby="incident-modal-title" aria-hidden="true">

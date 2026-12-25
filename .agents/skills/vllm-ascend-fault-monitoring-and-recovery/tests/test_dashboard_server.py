@@ -1,7 +1,7 @@
 import json
 import tempfile
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -336,6 +336,96 @@ class DashboardRepositoryTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_collector_compares_event_times_across_timezones(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_event(
+                    {
+                        "event_id": "agent-waiting-beijing-time",
+                        "source": "pi_agent",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "diagnosis_completed",
+                        "status": "waiting_for_user",
+                        "occurred_at": "2026-12-24T20:00:00+08:00",
+                    }
+                )
+                store.ingest_event(
+                    {
+                        "event_id": "monitor-recovered-utc",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "recovered_observed",
+                        "status": "recovered_observed",
+                        "occurred_at": "2026-12-24T12:05:00+00:00",
+                    }
+                )
+
+                incident = store.incident("deployment-1", "incident-1")
+                self.assertEqual(incident["status"], "recovered_observed")
+                self.assertEqual(incident["monitor_status"], "recovered_observed")
+                self.assertEqual(incident["agent_status"], "waiting_for_user")
+                self.assertEqual(
+                    incident["updated_at"], "2026-12-24T12:05:00+00:00"
+                )
+            finally:
+                store.close()
+
+    def test_collector_repairs_stale_materialized_incident_from_event_log(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_event(
+                    {
+                        "event_id": "agent-waiting-legacy",
+                        "source": "pi_agent",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "diagnosis_completed",
+                        "status": "waiting_for_user",
+                        "occurred_at": "2026-12-24T20:00:00+08:00",
+                    }
+                )
+                recovery = {
+                    "event_id": "monitor-recovered-legacy",
+                    "source": "monitor",
+                    "deployment_key": "deployment-1",
+                    "incident_id": "incident-1",
+                    "event_type": "recovered_observed",
+                    "status": "recovered_observed",
+                    "occurred_at": "2026-12-24T12:05:00+00:00",
+                }
+                store._connection.execute(
+                    """
+                    INSERT INTO incident_events (
+                        event_key, deployment_key, incident_id, event_version,
+                        source, event_type, status, occurred_at, received_at,
+                        payload_json
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        recovery["event_id"],
+                        recovery["deployment_key"],
+                        recovery["incident_id"],
+                        None,
+                        recovery["source"],
+                        recovery["event_type"],
+                        recovery["status"],
+                        recovery["occurred_at"],
+                        "2026-12-24T12:05:01+00:00",
+                        json.dumps(recovery),
+                    ),
+                )
+                store._connection.commit()
+
+                incident = store.incident("deployment-1", "incident-1")
+                self.assertEqual(incident["status"], "recovered_observed")
+                self.assertEqual(incident["monitor_status"], "recovered_observed")
+            finally:
+                store.close()
+
     def test_collector_uses_monitor_probe_time_and_carries_previous_service_signals(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteCollectorStore(Path(directory) / "collector.db")
@@ -464,6 +554,105 @@ class DashboardRepositoryTests(unittest.TestCase):
                 self.assertEqual(first["status"], "stored")
                 self.assertEqual(repeated["status"], "coalesced")
                 self.assertEqual(len(detail["timeline"]), 1)
+            finally:
+                store.close()
+
+    def test_fault_metrics_count_incidents_and_recovery_duration(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                now = datetime.now(timezone.utc).replace(microsecond=0)
+                active_detected_at = (now - timedelta(minutes=8)).isoformat()
+                recovered_detected_at = (now - timedelta(minutes=7)).isoformat()
+                recovered_at = (now - timedelta(minutes=3)).isoformat()
+
+                store.ingest_event(
+                    {
+                        "event_id": "monitor-detect-active",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-active",
+                        "event_type": "incident_detected",
+                        "status": "detected",
+                        "occurred_at": active_detected_at,
+                        "service": "decode-0",
+                        "signals": ["process_missing"],
+                    }
+                )
+                store.ingest_event(
+                    {
+                        "event_id": "monitor-observe-active",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-active",
+                        "event_type": "incident_observed",
+                        "status": "detected",
+                        "occurred_at": (now - timedelta(minutes=7)).isoformat(),
+                        "service": "decode-0",
+                        "signals": ["process_missing"],
+                    }
+                )
+                store.ingest_event(
+                    {
+                        "event_id": "monitor-detect-recovered",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-recovered",
+                        "event_type": "incident_detected",
+                        "status": "detected",
+                        "occurred_at": recovered_detected_at,
+                        "service": "decode-1",
+                        "signals": ["readiness_failed"],
+                    }
+                )
+                store.ingest_event(
+                    {
+                        "event_id": "monitor-recovered",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-recovered",
+                        "event_type": "recovered_observed",
+                        "status": "recovered_observed",
+                        "occurred_at": recovered_at,
+                        "service": "decode-1",
+                        "signals": ["readiness_failed"],
+                    }
+                )
+
+                metrics = CollectorDashboardRepository(store).dashboard()[
+                    "fault_metrics"
+                ]
+
+                self.assertEqual(
+                    sum(item["count"] for item in metrics["daily_incidents"]), 2
+                )
+                daily_with_incidents = next(
+                    item
+                    for item in metrics["daily_incidents"]
+                    if item["count"]
+                )
+                self.assertEqual(
+                    {
+                        item["service"] for item in daily_with_incidents["incidents"]
+                    },
+                    {"decode-0", "decode-1"},
+                )
+                self.assertEqual(metrics["total_detected_count"], 2)
+                self.assertEqual(metrics["recovered_count"], 1)
+                self.assertEqual(metrics["unrecovered_count"], 1)
+                self.assertEqual(metrics["recovery_sample_count"], 1)
+                self.assertEqual(
+                    next(
+                        item["count"]
+                        for item in metrics["recovery_duration_buckets"]
+                        if item["label"] == "3 - 5 分钟"
+                    ),
+                    1,
+                )
+                active = store.incident("deployment-1", "incident-active")
+                recovered = store.incident("deployment-1", "incident-recovered")
+                self.assertEqual(active["detected_at"], active_detected_at)
+                self.assertEqual(recovered["recovered_at"], recovered_at)
             finally:
                 store.close()
 
