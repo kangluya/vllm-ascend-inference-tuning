@@ -31,6 +31,19 @@
 4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
 5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。中央看板采用 SSH 拉取时，不在远程清单中配置 `dashboard_publish.endpoint`；中央 SSH Pull Collector 每 30 秒调用监控脚本的 `--export-dashboard` 只读导出，获取心跳、探针和 incident 当前状态。Pi 收到新 incident 后立即向 Collector 转发 `incident_detected`，不等待下一轮 SSH 拉取。
 
+### 1.4 Pi Extension 的单会话监听限制
+
+当前 `.pi/extensions/vllm-fault-events.ts` 在每个 Pi 会话中尝试监听固定的 `0.0.0.0:8765`。第一个成功监听的 Pi 会话拥有该端口；后续 Pi 会话由于端口已占用会进入非监听模式，不能接收故障事件。扩展的 `routes` 路由表和 `currentContext` 也只存在于当前 Pi 进程内存中，不能跨会话共享。
+
+因此：
+
+- 一个 Pi 会话可以通过多次调用 `vllm_fault_register_deployment` 登记多个 deployment_key；
+- 不能在后续 Pi 会话中登记 deployment_key 后，期待同一个 `agent_notify.endpoint` 自动把事件转发到后续会话；
+- 初始化或会话恢复时，必须从监控进程可达的 `/health` 确认监听会话状态、`session_id` 和 `deployment_keys`，确认目标 deployment_key 已登记后才能启动监控单元；
+- 需要切换监听会话时，先停止或关闭原 Pi 会话以释放 `8765`，再在新会话重新登记全部 deployment_key，并重新确认 `/health`；
+- 如果 `8765` 已被占用但无法确认监听会话归属，必须停止监控初始化或恢复流程并提示用户处理会话冲突，不能直接启动监控单元；
+- Pi 会话关闭后，原会话中的内存路由和去重状态都会丢失。新会话接管时必须重新登记 deployment_key，并按第 7 章对账 `events/` 中的未解决事件。
+
 ### 1.5 中央故障监测面板
 
 面板是可选的观察入口，不改变监控进程和 Agent 的职责边界。中央服务器运行独立的 SSH Pull
@@ -83,19 +96,6 @@ Agent 上报 `diagnosis` 时必须使用 `summary`、`root_cause_category`、`ro
 不能用只包含 `conclusion`、`evidence_refs` 的自由对象或字符串步骤数组代替正式字段。Collector 和前端只接受 Pi 工具 schema 定义的新字段；字段不完整的事件会被拒绝。
 
 监控进程每轮仍通过状态快照刷新故障的最新观测时间和探针结果；同一 incident 的服务、恢复组、受影响服务和 signals 未变化时，不重复追加 `incident_observed` 时间线。只有故障事实变化、观察到恢复，或 Agent 状态、诊断、方案和验收发生变化时才新增时间线事件。
-
-### 1.4 Pi Extension 的单会话监听限制
-
-当前 `.pi/extensions/vllm-fault-events.ts` 在每个 Pi 会话中尝试监听固定的 `0.0.0.0:8765`。第一个成功监听的 Pi 会话拥有该端口；后续 Pi 会话由于端口已占用会进入非监听模式，不能接收故障事件。扩展的 `routes` 路由表和 `currentContext` 也只存在于当前 Pi 进程内存中，不能跨会话共享。
-
-因此：
-
-- 一个 Pi 会话可以通过多次调用 `vllm_fault_register_deployment` 登记多个 deployment_key；
-- 不能在后续 Pi 会话中登记 deployment_key 后，期待同一个 `agent_notify.endpoint` 自动把事件转发到后续会话；
-- 初始化或会话恢复时，必须从监控进程可达的 `/health` 确认监听会话状态、`session_id` 和 `deployment_keys`，确认目标 deployment_key 已登记后才能启动监控单元；
-- 需要切换监听会话时，先停止或关闭原 Pi 会话以释放 `8765`，再在新会话重新登记全部 deployment_key，并重新确认 `/health`；
-- 如果 `8765` 已被占用但无法确认监听会话归属，必须停止监控初始化或恢复流程并提示用户处理会话冲突，不能直接启动监控单元；
-- Pi 会话关闭后，原会话中的内存路由和去重状态都会丢失。新会话接管时必须重新登记 deployment_key，并按第 7 章对账 `events/` 中的未解决事件。
 
 ## 2. systemd 监控单元
 

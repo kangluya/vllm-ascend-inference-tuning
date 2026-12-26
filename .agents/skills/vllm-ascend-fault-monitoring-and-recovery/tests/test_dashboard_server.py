@@ -197,7 +197,7 @@ class DashboardRepositoryTests(unittest.TestCase):
                     payload = json.loads(response.read().decode("utf-8"))
                     self.assertEqual(payload["summary"]["deployment_count"], 1)
                 with urlopen(f"http://127.0.0.1:{port}/") as response:
-                    self.assertIn("故障监测面板", response.read().decode("utf-8"))
+                    self.assertIn("异常监测面板", response.read().decode("utf-8"))
                 url = f"http://127.0.0.1:{port}/api/dashboard"
                 with urlopen(url + "?window_days=14&deployment_key=missing") as response:
                     scoped = json.loads(response.read())
@@ -572,8 +572,8 @@ class DashboardRepositoryTests(unittest.TestCase):
             try:
                 now = datetime.now(timezone.utc).replace(microsecond=0)
                 active_detected_at = (now - timedelta(minutes=8)).isoformat()
-                recovered_detected_at = (now - timedelta(minutes=7)).isoformat()
-                recovered_at = (now - timedelta(minutes=3)).isoformat()
+                recovered_detected_at = (now - timedelta(minutes=5)).isoformat()
+                recovered_at = (now - timedelta(minutes=1)).isoformat()
 
                 store.ingest_event(
                     {
@@ -662,6 +662,46 @@ class DashboardRepositoryTests(unittest.TestCase):
                 recovered = store.incident("deployment-1", "incident-recovered")
                 self.assertEqual(active["detected_at"], active_detected_at)
                 self.assertEqual(recovered["recovered_at"], recovered_at)
+            finally:
+                store.close()
+
+    def test_fault_metrics_merge_multi_node_incidents_into_one_episode(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                now = datetime.now(timezone.utc).replace(microsecond=0)
+                detected = (now - timedelta(minutes=4)).isoformat()
+                for index, node in enumerate(("node-a", "node-b", "node-c"), start=1):
+                    store.ingest_event(
+                        {
+                            "event_id": f"multi-node-detected-{index}",
+                            "source": "monitor",
+                            "deployment_key": "deployment-1",
+                            "incident_id": f"incident-node-{index}",
+                            "event_type": "incident_detected",
+                            "status": "detected",
+                            "occurred_at": detected,
+                            "service": f"decode-{index}",
+                            "node": node,
+                            "recovery_group": "decode-group",
+                            "signals": ["process_missing"],
+                        }
+                    )
+
+                metrics = CollectorDashboardRepository(store).dashboard()[
+                    "fault_metrics"
+                ]
+
+                self.assertEqual(metrics["total_detected_count"], 1)
+                daily_with_incidents = next(
+                    item for item in metrics["daily_incidents"] if item["count"]
+                )
+                self.assertEqual(daily_with_incidents["count"], 1)
+                self.assertEqual(daily_with_incidents["incidents"][0]["incident_count"], 3)
+                self.assertEqual(
+                    set(daily_with_incidents["incidents"][0]["nodes"]),
+                    {"node-a", "node-b", "node-c"},
+                )
             finally:
                 store.close()
 

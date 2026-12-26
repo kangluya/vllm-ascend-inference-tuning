@@ -36,6 +36,7 @@ RECOVERY_DURATION_BUCKETS = (
     ("5 - 10 分钟", 600),
     (">= 10 分钟", None),
 )
+FAULT_EPISODE_WINDOW_SECONDS = 120
 
 
 def utc_now() -> str:
@@ -97,7 +98,7 @@ def _monitor_observed_at(snapshot: Mapping[str, Any]) -> Any:
 def _status_label(status: str) -> str:
     return {
         "healthy": "正常",
-        "fault": "故障",
+        "fault": "异常",
         "unknown": "未知",
         "attention": "需关注",
         "no_data": "无数据",
@@ -123,6 +124,144 @@ def _metric_key(item: Mapping[str, Any]) -> tuple[str, str] | None:
     if not deployment_key or not incident_id:
         return None
     return deployment_key, incident_id
+
+
+def _metric_group_identity(item: Mapping[str, Any]) -> str:
+    deployment_key = _text(item.get("deployment_key"))
+    # recovery_group describes the recovery unit, so it cannot identify a
+    # cluster-wide fault episode when Router/Prefill/Decode use separate groups.
+    return f"deployment:{deployment_key}"
+
+
+def _append_unique(item: dict[str, Any], field: str, value: Any) -> None:
+    if value is None or value == "":
+        return
+    values = item.setdefault(field, [])
+    text = str(value)
+    if text and text not in values:
+        values.append(text)
+
+
+def _merge_metric_metadata(target: dict[str, Any], value: Mapping[str, Any]) -> None:
+    for field in ("service", "node", "recovery_group"):
+        text = _text(value.get(field))
+        if text and not target.get(field):
+            target[field] = text
+    for field in ("services", "nodes", "affected_services", "signals"):
+        for item in _as_list(value.get(field)):
+            _append_unique(target, field, item)
+    _append_unique(target, "services", value.get("service"))
+    _append_unique(target, "nodes", value.get("node"))
+
+
+def _metric_records(
+    events: list[Mapping[str, Any]],
+    incidents: list[Mapping[str, Any]],
+) -> dict[tuple[str, str], dict[str, Any]]:
+    records: dict[tuple[str, str], dict[str, Any]] = {}
+
+    def add(value: Mapping[str, Any], *, event_type: str = "") -> None:
+        key = _metric_key(value)
+        timestamp = _metric_time(value)
+        if key is None:
+            return
+        record = records.setdefault(
+            key,
+            {
+                "identity": _metric_group_identity(value),
+                "detected": None,
+                "recovered": None,
+                "metadata": {
+                    "deployment_key": key[0],
+                    "incident_id": key[1],
+                    "incident_ids": [key[1]],
+                    "services": [],
+                    "nodes": [],
+                    "affected_services": [],
+                    "signals": [],
+                },
+            },
+        )
+        _merge_metric_metadata(record["metadata"], value)
+        if timestamp is None:
+            return
+        kind = event_type or _text(value.get("event_type"))
+        if kind == "incident_detected":
+            current = record["detected"]
+            record["detected"] = timestamp if current is None else min(current, timestamp)
+        elif kind in {"recovered_observed", "recovered"}:
+            current = record["recovered"]
+            record["recovered"] = timestamp if current is None else min(current, timestamp)
+
+    for event in events:
+        add(event)
+    for incident in incidents:
+        add(incident, event_type="incident_detected")
+        if _text(incident.get("status")) in RESOLVED_STATES:
+            add(
+                {
+                    **incident,
+                    "event_type": _text(incident.get("status")),
+                    "occurred_at": incident.get("recovered_at")
+                    or incident.get("updated_at"),
+                }
+            )
+    return records
+
+
+def _group_metric_records(records: Mapping[tuple[str, str], Mapping[str, Any]]) -> list[dict[str, Any]]:
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for record in records.values():
+        if record.get("detected") is None:
+            continue
+        grouped.setdefault(str(record["identity"]), []).append(dict(record))
+
+    episodes: list[dict[str, Any]] = []
+    for identity, values in grouped.items():
+        values.sort(key=lambda item: item["detected"])
+        identity_episodes: list[dict[str, Any]] = []
+        for record in values:
+            current = identity_episodes[-1] if identity_episodes else None
+            if (
+                current is None
+                or (record["detected"] - current["last_detected"]).total_seconds()
+                > FAULT_EPISODE_WINDOW_SECONDS
+            ):
+                current = {
+                    "identity": identity,
+                    "records": [],
+                    "last_detected": record["detected"],
+                }
+                identity_episodes.append(current)
+            current["records"].append(record)
+            current["last_detected"] = max(current["last_detected"], record["detected"])
+        episodes.extend(identity_episodes)
+
+    result: list[dict[str, Any]] = []
+    for episode in episodes:
+        values = episode["records"]
+        first = min(values, key=lambda item: item["detected"])
+        metadata = dict(first["metadata"])
+        metadata["incident_ids"] = []
+        metadata["services"] = []
+        metadata["nodes"] = []
+        metadata["affected_services"] = []
+        metadata["signals"] = []
+        for value in values:
+            _merge_metric_metadata(metadata, value["metadata"])
+            _append_unique(metadata, "incident_ids", value["metadata"].get("incident_id"))
+        metadata["incident_count"] = len(values)
+        detected = min(value["detected"] for value in values)
+        recovery_times = [value["recovered"] for value in values]
+        recovered = max(recovery_times) if recovery_times and all(recovery_times) else None
+        result.append(
+            {
+                "metadata": metadata,
+                "detected": detected,
+                "recovered": recovered,
+            }
+        )
+    return result
 
 
 def _metric_time(item: Mapping[str, Any]) -> datetime | None:
@@ -156,87 +295,34 @@ def _build_fault_metrics(
     daily = {
         first_day + timedelta(days=index): 0 for index in range(window_days)
     }
-    detected: dict[tuple[str, str], datetime] = {}
-    recovered: dict[tuple[str, str], datetime] = {}
-    metadata: dict[tuple[str, str], dict[str, Any]] = {}
-
-    for event in events:
-        key = _metric_key(event)
-        timestamp = _metric_time(event)
-        if key is None or timestamp is None:
-            continue
-        item = metadata.setdefault(
-            key,
-            {"deployment_key": key[0], "incident_id": key[1]},
-        )
-        for field in ("service", "node"):
-            value = _text(event.get(field))
-            if value and not item.get(field):
-                item[field] = value
-        event_type = _text(event.get("event_type"))
-        if event_type == "incident_detected":
-            detected[key] = min(timestamp, detected.get(key, timestamp))
-        elif event_type in {"recovered_observed", "recovered"}:
-            recovered[key] = min(timestamp, recovered.get(key, timestamp))
-
-    # Files mode and older collector records may only contain the incident
-    # summary. Use its lifecycle fields as a fallback, without counting status
-    # update timestamps as new failures.
-    for incident in incidents:
-        key = _metric_key(incident)
-        if key is None:
-            continue
-        item = metadata.setdefault(
-            key,
-            {"deployment_key": key[0], "incident_id": key[1]},
-        )
-        for field in ("service", "node"):
-            value = _text(incident.get(field))
-            if value and not item.get(field):
-                item[field] = value
-        detected_at = _parse_time(incident.get("detected_at"))
-        if detected_at is not None:
-            detected_at = detected_at.replace(
-                tzinfo=detected_at.tzinfo or timezone.utc
-            ).astimezone(timezone.utc)
-            detected[key] = min(detected_at, detected.get(key, detected_at))
-        if _text(incident.get("status")) in RESOLVED_STATES:
-            recovered_at = _parse_time(
-                incident.get("recovered_at") or incident.get("updated_at")
-            )
-            if recovered_at is not None:
-                recovered_at = recovered_at.replace(
-                    tzinfo=recovered_at.tzinfo or timezone.utc
-                ).astimezone(timezone.utc)
-                recovered[key] = min(
-                    recovered_at, recovered.get(key, recovered_at)
-                )
-
-    detected_in_window = {
-        key: value for key, value in detected.items() if first_day <= value.date() <= now.date()
-    }
+    episodes = _group_metric_records(_metric_records(events, incidents))
+    detected_in_window = [
+        episode
+        for episode in episodes
+        if first_day <= episode["detected"].date() <= now.date()
+    ]
     daily_items: dict[date, list[dict[str, Any]]] = {
         item_date: [] for item_date in daily
     }
-    for key, timestamp in detected_in_window.items():
+    for episode in detected_in_window:
+        timestamp = episode["detected"]
         if timestamp.date() in daily:
             daily[timestamp.date()] += 1
-            daily_items[timestamp.date()].append(metadata[key])
+            daily_items[timestamp.date()].append(episode["metadata"])
 
-    recovered_in_window = {
-        key: value
-        for key, value in recovered.items()
-        if key in detected_in_window
-    }
+    recovered_in_window = [episode for episode in detected_in_window if episode["recovered"]]
     durations = []
     bucket_counts = {label: 0 for label, _ in RECOVERY_DURATION_BUCKETS}
-    for key, recovered_at in recovered_in_window.items():
-        duration = max(0.0, (recovered_at - detected_in_window[key]).total_seconds())
+    for episode in recovered_in_window:
+        duration = max(
+            0.0,
+            (episode["recovered"] - episode["detected"]).total_seconds(),
+        )
         durations.append(duration)
         for index, (label, upper_bound) in enumerate(RECOVERY_DURATION_BUCKETS):
             if upper_bound is None or duration < upper_bound:
                 bucket_counts[label] += 1
-                metadata[key]["duration_bucket"] = index
+                episode["metadata"]["duration_bucket"] = index
                 break
 
     average = sum(durations) / len(durations) if durations else None
