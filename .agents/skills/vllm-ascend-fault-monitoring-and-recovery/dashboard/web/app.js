@@ -20,6 +20,9 @@ const state = {
   expanded: false,
   page: 1,
   chartSelection: null,
+  chartServiceSelections: new Map(),
+  chartEpisodeRecords: [],
+  chartIncidentModalIndex: null,
   request: null,
 };
 
@@ -614,7 +617,7 @@ function incidentSummary(incident) {
 
 function incidentServiceName(incident) {
   const services = Array.isArray(incident?.services) ? incident.services.filter(Boolean) : [];
-  if (services.length > 1) return `${services[0]} 等 ${services.length} 个服务`;
+  if (services.length > 1) return `${services[0]} 等 ${services.length} 个服务实例`;
   return incident?.service || incident?.recovery_group || "未命名服务";
 }
 
@@ -859,7 +862,7 @@ function renderDetail() {
     const {kind, label} = state.chartSelection;
     const row = state.charts[kind].find((r) => r.label === label);
     title.textContent = `${label} · ${row?.count || 0} 起事件`;
-    panel.innerHTML = eventList(row?.incidents || []);
+    panel.innerHTML = renderMetricOverview(row?.incidents || []);
     return;
   }
   const d = state.deployments.get(state.selectedDeployment);
@@ -876,6 +879,9 @@ function openDetails(deploymentKey, chartSelection = null) {
   state.selectedDeployment = deploymentKey;
   state.selectedService = null;
   state.chartSelection = chartSelection;
+  state.chartServiceSelections.clear();
+  state.chartEpisodeRecords = [];
+  state.chartIncidentModalIndex = null;
   state.nodeEvent = state.nodeView = state.nodeId = state.nodeDetail = null;
   state.nodeDetails.clear();
   state.nodeDetailRequests.clear();
@@ -890,12 +896,83 @@ function openDetails(deploymentKey, chartSelection = null) {
 }
 
 function incidentContext(item, deployment) {
-  const affected = Array.isArray(item.affected_services) ? item.affected_services : [];
-  const peers = affected.filter((id) => id !== item.service);
-  const origin = [incidentServiceName(item), incidentNodeName(deployment, item)].filter(Boolean).join(" · ");
-  return [peers.length ? `首报服务 ${origin}` : origin, incidentSignals(item).join(" · "),
-    peers.length ? `关联服务 ${peers.slice(0, 3).join("、")}${peers.length > 3 ? ` 等 ${peers.length} 项` : ""}` : "",
+  const affected = [
+    ...(Array.isArray(item.affected_services) ? item.affected_services : []),
+    ...(Array.isArray(item.services) ? item.services : []),
+  ].filter(Boolean);
+  const instances = [...new Set(affected)];
+  const primary = item.service || instances[0] || "";
+  const peers = instances.filter((id) => id !== primary);
+  const origin = [primary || incidentServiceName(item), incidentNodeName(deployment, item)].filter(Boolean).join(" · ");
+  return [peers.length ? `首报实例 ${origin}` : origin, incidentSignals(item).join(" · "),
+    peers.length ? `关联实例 ${peers.slice(0, 3).join("、")}${peers.length > 3 ? ` 等 ${peers.length} 项` : ""}` : "",
   ].filter(Boolean).join(" · ");
+}
+
+function metricIncidentRecords(item) {
+  const ids = Array.isArray(item?.incident_ids) ? item.incident_ids : [];
+  const records = ids
+    .map((incidentId) => state.lookup.get(JSON.stringify([item.deployment_key, incidentId])))
+    .filter(Boolean);
+  if (records.length) return records;
+  const services = new Set([
+    ...(Array.isArray(item?.services) ? item.services : []),
+    ...(Array.isArray(item?.affected_services) ? item.affected_services : []),
+  ]);
+  return state.incidents.filter((incident) => (
+    incident.deployment_key === item?.deployment_key
+    && (!services.size || services.has(incident.service))
+  ));
+}
+
+function metricServiceIds(item, records) {
+  return [...new Set([
+    ...(Array.isArray(item?.services) ? item.services : []),
+    ...(Array.isArray(item?.affected_services) ? item.affected_services : []),
+    ...records.map((incident) => incident.service),
+  ].filter(Boolean))];
+}
+
+function renderMetricIncident(item, index) {
+  const records = metricIncidentRecords(item);
+  const services = metricServiceIds(item, records);
+  const selectedService = state.chartServiceSelections.get(index) || records[0]?.service || services[0];
+  const record = records.find((incident) => incident.service === selectedService) || records[0] || item;
+  const deployment = state.deployments.get(item.deployment_key);
+  const serviceNodes = records.map((incident) => `${incident.service} · ${incident.node || "节点未定位"}`);
+  return `<article class="chart-incident-detail">
+    <div class="detail-meta">首次发现 ${escapeHtml(formatTime(item.detected_at || record?.detected_at))} · 涉及 ${services.length} 个服务实例</div>
+    <div class="chart-service-picker" role="group" aria-label="异常服务实例">
+      ${services.map((serviceId) => `<button type="button" data-chart-incident="${index}" data-chart-service="${escapeHtml(serviceId)}" aria-pressed="${serviceId === selectedService}">${escapeHtml(serviceId)}</button>`).join("")}
+    </div>
+    <div class="detail-meta">${escapeHtml(serviceNodes.join("、"))}</div>
+    ${record ? `<div class="detail-meta">${escapeHtml(incidentContext(record, deployment))}</div>${renderEvidence(record)}` : `<div class="empty-inline">暂无对应服务实例详情。</div>`}
+  </article>`;
+}
+
+function renderMetricIncidents(items) {
+  if (!items.length) return '<div class="empty-state">暂无异常事件记录</div>';
+  return `<div class="chart-incident-list">${items.map((item, index) => renderMetricIncident(item, index)).join("")}</div>`;
+}
+
+function renderMetricOverview(items) {
+  if (!items.length) return '<div class="empty-state">暂无异常事件记录</div>';
+  const ordered = [...items].sort((left, right) => {
+    const leftTime = Date.parse(left.detected_at || left.updated_at || "") || 0;
+    const rightTime = Date.parse(right.detected_at || right.updated_at || "") || 0;
+    if (rightTime !== leftTime) return rightTime - leftTime;
+    return (Date.parse(right.updated_at || "") || 0) - (Date.parse(left.updated_at || "") || 0);
+  });
+  state.chartEpisodeRecords = ordered;
+  return `<div class="event-block">${ordered.map((incident, index) =>
+    `<button type="button" class="event-row" data-incident="${escapeHtml(keyFor(incident))}" data-chart-episode="${index}">
+      <div class="incident-meta">
+        <strong>${escapeHtml(incident.deployment_key)} · ${escapeHtml(incidentServiceName(incident))}</strong>
+        ${statusBadge(incidentCurrentStatus(incident))}
+      </div>
+      <div class="incident-subtitle">${escapeHtml(formatTime(incident.detected_at))} · ${escapeHtml(category(incident))} · ${escapeHtml(incidentNodeName(state.deployments.get(incident.deployment_key), incident))}</div>
+      <div class="incident-subtitle">${escapeHtml(incidentSummary(incident))}</div>
+    </button>`).join("")}</div>`;
 }
 
 function renderEvidence(item) {
@@ -915,11 +992,23 @@ function renderEvidence(item) {
 }
 
 function renderIncidentModal() {
+  state.chartIncidentModalIndex = null;
   const item = state.detail || state.lookup.get(state.selectedIncident);
   $("#incident-modal-title").textContent = item ? `${item.deployment_key} · ${incidentServiceName(item)}` : "事件详情";
   $("#incident-modal-context").textContent = item ? formatTime(item.detected_at || item.updated_at) : "";
   $("#incident-modal-signals").textContent = item ? incidentContext(item, state.deployments.get(item.deployment_key)) : "";
   setPanel($("#incident-modal-content"), item ? renderEvidence(item) : '<div class="empty-state">未找到事件记录</div>');
+}
+
+function renderChartIncidentModal(index) {
+  state.chartIncidentModalIndex = index;
+  const selection = state.chartSelection;
+  const row = selection ? state.charts[selection.kind].find((item) => item.label === selection.label) : null;
+  const item = state.chartEpisodeRecords[index] || row?.incidents?.[index];
+  $("#incident-modal-title").textContent = item ? `${item.deployment_key} · 服务实例详情` : "事件详情";
+  $("#incident-modal-context").textContent = item ? `${item.deployment_key} · ${formatTime(item.detected_at)}` : "";
+  $("#incident-modal-signals").textContent = item ? `本次异常涉及 ${metricServiceIds(item, metricIncidentRecords(item)).length} 个服务实例` : "";
+  setPanel($("#incident-modal-content"), item ? renderMetricIncident(item, index) : '<div class="empty-state">未找到异常事件记录</div>');
 }
 
 async function loadIncidentDetail(forNode = false) {
@@ -984,12 +1073,24 @@ function renderDashboard(data) {
   renderMetrics();
   renderFaultProgress();
   renderDeployments();
+  const chartModalIndex = state.chartIncidentModalIndex;
+  const chartModalWasOpen = $("#incident-modal").open && chartModalIndex != null && Boolean(state.chartSelection);
   if ($("#detail-modal").open) {
     state.nodeDetails.clear();
     state.nodeDetailRequests.clear();
     renderDetail();
   }
+  if (chartModalWasOpen) {
+    state.chartIncidentModalIndex = chartModalIndex;
+    renderChartIncidentModal(chartModalIndex);
+    if (!$("#incident-modal").open) $("#incident-modal").showModal();
+    return;
+  }
   if ($("#incident-modal").open) {
+    if (state.chartIncidentModalIndex != null && state.chartSelection) {
+      renderChartIncidentModal(state.chartIncidentModalIndex);
+      return;
+    }
     const updated = state.lookup.get(state.selectedIncident);
     state.detail = updated && state.detail ? {...updated, timeline: state.detail.timeline} : null;
     renderIncidentModal();
@@ -1063,6 +1164,7 @@ $("#detail-modal").addEventListener("close", () => {
   state.nodeDetail = null;
   state.nodeDetails.clear();
   state.nodeDetailRequests.clear();
+  state.chartServiceSelections.clear();
 });
 $("#node-search").addEventListener("input", () => {
   $("#node-list").scrollTop = 0;
@@ -1080,8 +1182,14 @@ document.addEventListener("click", (event) => {
   if (!state.data) return;
   const {kpi, page, incident, chart, value, progressView} = element.dataset;
   const row = element.closest("tr");
-  const {layout, nodes, node, role, nodeEvent, serviceId} = element.dataset;
-  if (layout) {
+  const {layout, nodes, node, role, nodeEvent, serviceId, chartIncident, chartService, chartEpisode} = element.dataset;
+  if (chartIncident != null && chartService) {
+    state.chartServiceSelections.set(Number(chartIncident), chartService);
+    renderChartIncidentModal(Number(chartIncident));
+  } else if (chartEpisode != null) {
+    renderChartIncidentModal(Number(chartEpisode));
+    if (!$("#incident-modal").open) $("#incident-modal").showModal();
+  } else if (layout) {
     state.layout = layout;
     resetTable();
   } else if (nodes) {
@@ -1091,7 +1199,7 @@ document.addEventListener("click", (event) => {
   } else if (node) {
     if (element.closest("#node-matrix")) {
       $("#node-search").value = "";
-      if (element.classList.contains("healthy")) state.nodeView = "all";
+      if (element.querySelector(".square.healthy")) state.nodeView = "all";
     }
     state.nodeId = node;
     state.selectedService = null;
@@ -1144,6 +1252,7 @@ document.addEventListener("click", (event) => {
 $("#incident-modal").addEventListener("close", () => {
   state.selectedIncident = null;
   state.detail = null;
+  state.chartIncidentModalIndex = null;
 });
 
 loadDashboard();

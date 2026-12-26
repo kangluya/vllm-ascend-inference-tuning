@@ -346,6 +346,11 @@ dialog::backdrop { background: #0d1c3b66; backdrop-filter: blur(3px) }
 .node-info .switch, #detail-panel .switch { flex-wrap: wrap; max-width: 100% }
 .node-info .switch button, #detail-panel .switch button { white-space: normal; overflow-wrap: anywhere }
 .node-service-picker { margin: 12px 0 }
+.chart-incident-list { display: grid; gap: 14px }
+.chart-incident-detail { padding: 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel) }
+.chart-service-picker { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 }
+.chart-service-picker button { padding: 7px 12px; border: 1px solid var(--line); border-radius: 6px; background: #f7faff; color: var(--text); font-weight: 600; cursor: pointer }
+.chart-service-picker button[aria-pressed="true"] { border-color: var(--blue); color: var(--blue); background: #ecf4ff }
 #detail-panel .incident-meta { margin-top: 10px }
 #detail-panel .probe-block { margin-top: 8px }
 #detail-panel .incident-meta, #detail-panel .detail-meta { gap: 6px 16px }
