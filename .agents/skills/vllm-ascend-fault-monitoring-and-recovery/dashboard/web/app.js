@@ -22,6 +22,9 @@ const state = {
   chartSelection: null,
   chartServiceSelections: new Map(),
   chartEpisodeRecords: [],
+  chartDetails: new Map(),
+  chartDetailRequests: new Set(),
+  chartDetailErrors: new Set(),
   chartIncidentModalIndex: null,
   request: null,
 };
@@ -127,6 +130,13 @@ const CHART_COLORS = ["#2065ef", "#7951ea", "#13b9b4", "#f6a23c", "#95a6bf"];
 const EMPTY = '<div class="empty-state">所选周期内暂无异常记录</div>';
 const RATE_NOTE = "按首次发现统计，恢复时间包含监控观察到的恢复和降级恢复。";
 const shortClock = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", hour12: false});
+const progressClock = new Intl.DateTimeFormat("zh-CN", {
+  month: "2-digit",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
 
 function duration(seconds) {
   if (seconds == null || !Number.isFinite(Number(seconds))) return "时长未知";
@@ -139,6 +149,11 @@ function duration(seconds) {
 function clockAt(value) {
   const time = Date.parse(value);
   return Number.isFinite(time) ? shortClock.format(time) : "";
+}
+
+function progressTimeAt(value) {
+  const time = Date.parse(value);
+  return Number.isFinite(time) ? progressClock.format(time) : "";
 }
 
 function incidentIsResolved(incident) {
@@ -305,7 +320,7 @@ function progress(incident) {
     const mode = override || (i > current ? "pending" : i === 0 ? "detected" : i < current ? "done" : "current");
     const mark = {detected: "!", done: "✓", failed: "×", paused: "Ⅱ"}[mode] || "";
     return `<li class="step ${mode}" title="${escapeHtml(time ? formatTime(time) : label)}">
-      <i>${mark}</i><time>${clockAt(time)}</time><span>${label}</span>
+      <i>${mark}</i><time>${progressTimeAt(time)}</time><span>${label}</span>
     </li>`;
   }).join("")}</ol>`;
 }
@@ -706,8 +721,21 @@ function renderIncidentTimeline(incident) {
     ${timeline.length ? `<div class="agent-timeline">${timeline.map((event) => `<div class="timeline-entry">
       <div class="timeline-marker"></div>
       <div><div class="timeline-meta">${escapeHtml(formatTime(event.occurred_at))} · ${escapeHtml(event.source || "unknown")}</div><strong>${escapeHtml(eventTypeLabel(event))}${event.repeat_count > 1 ? ` × ${escapeHtml(event.repeat_count)}` : ""}</strong>${timelineContext(event) ? `<div class="timeline-context">${escapeHtml(timelineContext(event))}</div>` : ""}<p>${escapeHtml(event.summary || "无摘要")}${event.last_occurred_at ? `；最近一次 ${escapeHtml(formatTime(event.last_occurred_at))}` : ""}</p></div>
-    </div>`).join("")}</div>` : `<div class="empty-inline">点击事件后加载 Collector 时间线；本地文件模式只显示当前事件内容。</div>`}
+    </div>`).join("")}</div>` : `<div class="empty-inline">${timelineEmptyMessage()}</div>`}
   </section>`;
+}
+
+function timelineEmptyMessage() {
+  if (state.chartIncidentModalIndex != null && state.data?.source === "central_collector") {
+    const record = chartIncidentRecord(state.chartIncidentModalIndex);
+    const key = record?.incident_id ? keyFor(record) : null;
+    if (key && state.chartDetailRequests.has(key)) return "正在加载 Collector 时间线…";
+    if (key && state.chartDetailErrors.has(key)) return "Collector 时间线加载失败，当前显示事件快照。";
+    return "当前事件暂无时间线记录。";
+  }
+  return state.data?.source === "central_collector"
+    ? "当前事件暂无时间线记录。"
+    : "本地文件模式没有单独的事件时间线记录。";
 }
 
 function eventList(incidents) {
@@ -740,23 +768,35 @@ function renderMatrix(nodes) {
   const counts = {healthy: 0, fault: 0, recovering: 0, unknown: 0};
   let missing = 0;
   for (const node of nodes) {
-    if (node.host) counts[node.status]++;
-    else missing++;
+    for (const service of node.services) {
+      const status = NODE_STATES[service.status] ? service.status : "unknown";
+      counts[status]++;
+      if (!node.host) missing++;
+    }
   }
   const legend = Object.entries(counts).map(([status, count]) =>
     `<span><i class="square ${status}"></i>${NODE_STATES[status]} <b>${count}</b></span>`
   ).join("");
-  $("#node-summary").innerHTML = `<div class="matrix-title">节点概览 <span class="note">共 ${nodes.length - missing} 个节点${missing ? ` · ${missing} 项未定位` : ""}</span></div>
+  const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
+  $("#node-summary").innerHTML = `<div class="matrix-title">节点概览 <span class="note">共 ${total} 个服务实例${missing ? ` · ${missing} 项未定位` : ""}</span></div>
     <div class="node-legend">${legend}</div>`;
   const matrix = $("#node-matrix");
   const scroll = matrix.scrollTop;
   matrix.innerHTML = nodes.map((node) => {
-    const hint = escapeHtml(nodeHint(node));
-    return `<button type="button" class="matrix-node" data-node="${escapeHtml(node.id)}"
-      title="${hint}" aria-label="${hint}" aria-pressed="${state.nodeId === node.id}">
-      <span class="square ${node.status}" aria-hidden="true"></span>
-      <span class="matrix-node-name truncate">${escapeHtml(node.name)}</span>
-    </button>`;
+    const blocks = node.services.map((service) => {
+      const status = NODE_STATES[service.status] ? service.status : "unknown";
+      const hint = escapeHtml([node.name, service.service_id, NODE_STATES[status],
+        ...(service.signals || []).map((signal) => SIGNAL_TYPES[signal] || signal),
+      ].join(" · "));
+      return `<button type="button" class="square instance-block ${status}"
+        data-node="${escapeHtml(node.id)}" data-service-id="${escapeHtml(service.service_id)}"
+        title="${hint}" aria-label="${hint}"
+        aria-pressed="${state.nodeId === node.id && state.selectedService === service.service_id}"></button>`;
+    }).join("");
+    return `<div class="matrix-node-row">
+      <span class="matrix-node-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span>
+      <div class="instance-blocks" role="group" aria-label="${escapeHtml(node.name)} 的服务实例">${blocks || '<span class="note">暂无实例数据</span>'}</div>
+    </div>`;
   }).join("");
   matrix.scrollTop = scroll;
 }
@@ -796,6 +836,9 @@ function renderNodes(deployment, active) {
     || rows.find((n) => active[0] && n.incidents.includes(active[0]) && n.services.some((s) => s.service_id === active[0].service))
     || rows.find((n) => active[0] && n.incidents.includes(active[0])) || rows[0];
   state.nodeId = selected?.id;
+  const preferredService = state.selectedService || selected?.incidents[0]?.service;
+  state.selectedService = selected?.services.some((service) => service.service_id === preferredService)
+    ? preferredService : selected?.services[0]?.service_id || null;
   renderMatrix(nodes);
   const list = $("#node-list");
   const scroll = list.scrollTop;
@@ -827,10 +870,6 @@ function renderNodeDetail(node, deployment) {
     panel.innerHTML = "";
     return;
   }
-  const preferredService = state.selectedService || node.incidents[0]?.service || node.services[0]?.service_id;
-  state.selectedService = node.services.some((service) => service.service_id === preferredService)
-    ? preferredService
-    : node.services[0]?.service_id || null;
   const picker = node.services.length > 1 ? `<div class="switch node-service-picker" role="group" aria-label="节点服务">${node.services.map((service) =>
     `<button type="button" data-service-id="${escapeHtml(service.service_id)}" aria-pressed="${service.service_id === state.selectedService}">${escapeHtml(service.service_id)}</button>`
   ).join("")}</div>` : "";
@@ -881,6 +920,9 @@ function openDetails(deploymentKey, chartSelection = null) {
   state.chartSelection = chartSelection;
   state.chartServiceSelections.clear();
   state.chartEpisodeRecords = [];
+  state.chartDetails.clear();
+  state.chartDetailRequests.clear();
+  state.chartDetailErrors.clear();
   state.chartIncidentModalIndex = null;
   state.nodeEvent = state.nodeView = state.nodeId = state.nodeDetail = null;
   state.nodeDetails.clear();
@@ -925,6 +967,17 @@ function metricIncidentRecords(item) {
   ));
 }
 
+function chartIncidentRecord(index) {
+  const selection = state.chartSelection;
+  const row = selection ? state.charts[selection.kind]?.find((item) => item.label === selection.label) : null;
+  const item = state.chartEpisodeRecords[index] || row?.incidents?.[index];
+  if (!item) return null;
+  const records = metricIncidentRecords(item);
+  const services = metricServiceIds(item, records);
+  const selectedService = state.chartServiceSelections.get(index) || records[0]?.service || services[0];
+  return records.find((incident) => incident.service === selectedService) || records[0] || item;
+}
+
 function metricServiceIds(item, records) {
   return [...new Set([
     ...(Array.isArray(item?.services) ? item.services : []),
@@ -937,15 +990,14 @@ function renderMetricIncident(item, index) {
   const records = metricIncidentRecords(item);
   const services = metricServiceIds(item, records);
   const selectedService = state.chartServiceSelections.get(index) || records[0]?.service || services[0];
-  const record = records.find((incident) => incident.service === selectedService) || records[0] || item;
+  const baseRecord = records.find((incident) => incident.service === selectedService) || records[0] || item;
+  const record = state.chartDetails.get(keyFor(baseRecord)) || baseRecord;
   const deployment = state.deployments.get(item.deployment_key);
-  const serviceNodes = records.map((incident) => `${incident.service} · ${incident.node || "节点未定位"}`);
   return `<article class="chart-incident-detail">
     <div class="detail-meta">首次发现 ${escapeHtml(formatTime(item.detected_at || record?.detected_at))} · 涉及 ${services.length} 个服务实例</div>
     <div class="chart-service-picker" role="group" aria-label="异常服务实例">
       ${services.map((serviceId) => `<button type="button" data-chart-incident="${index}" data-chart-service="${escapeHtml(serviceId)}" aria-pressed="${serviceId === selectedService}">${escapeHtml(serviceId)}</button>`).join("")}
     </div>
-    <div class="detail-meta">${escapeHtml(serviceNodes.join("、"))}</div>
     ${record ? `<div class="detail-meta">${escapeHtml(incidentContext(record, deployment))}</div>${renderEvidence(record)}` : `<div class="empty-inline">暂无对应服务实例详情。</div>`}
   </article>`;
 }
@@ -1009,6 +1061,7 @@ function renderChartIncidentModal(index) {
   $("#incident-modal-context").textContent = item ? `${item.deployment_key} · ${formatTime(item.detected_at)}` : "";
   $("#incident-modal-signals").textContent = item ? `本次异常涉及 ${metricServiceIds(item, metricIncidentRecords(item)).length} 个服务实例` : "";
   setPanel($("#incident-modal-content"), item ? renderMetricIncident(item, index) : '<div class="empty-state">未找到异常事件记录</div>');
+  void loadChartIncidentDetail(index);
 }
 
 async function loadIncidentDetail(forNode = false) {
@@ -1033,6 +1086,32 @@ async function loadIncidentDetail(forNode = false) {
       const target = forNode ? $("#detail-panel .detail-meta") : $("#incident-modal-signals");
       if (target) target.textContent += " · 详细时间线获取失败，正在展示快照";
     }
+  }
+}
+
+async function loadChartIncidentDetail(index) {
+  if (state.data?.source !== "central_collector") return;
+  const baseRecord = chartIncidentRecord(index);
+  if (!baseRecord?.incident_id) return;
+  const key = keyFor(baseRecord);
+  if (state.chartDetails.has(key) || state.chartDetailRequests.has(key)) return;
+  state.chartDetailRequests.add(key);
+  state.chartDetailErrors.delete(key);
+  const path = JSON.parse(key).map(encodeURIComponent).join("/");
+  try {
+    const response = await fetch(`/api/v1/incidents/${path}`, {cache: "no-store"});
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    state.chartDetails.set(key, {...baseRecord, ...(await response.json())});
+    if (state.chartIncidentModalIndex === index && $("#incident-modal").open) {
+      renderChartIncidentModal(index);
+    }
+  } catch {
+    state.chartDetailErrors.add(key);
+    if (state.chartIncidentModalIndex === index && $("#incident-modal").open) {
+      renderChartIncidentModal(index);
+    }
+  } finally {
+    state.chartDetailRequests.delete(key);
   }
 }
 
@@ -1061,13 +1140,12 @@ function renderDashboard(data) {
   state.current = currentModels(data.incidents);
   state.lookup = new Map(data.incidents.map((i) => [keyFor(i), i]));
   const scope = $("#scope-filter");
-  const keys = data.deployment_keys || [...state.deployments.keys()];
+  const keys = [...new Set(data.deployment_keys || [...state.deployments.keys()])];
   const selected = scope.value;
-  if (selected && !keys.includes(selected)) keys.push(selected);
   if (keys.join("\n") !== [...scope.options].slice(1).map((o) => o.value).join("\n")) {
     scope.replaceChildren(new Option("全部部署", ""), ...keys.map((key) => new Option(key, key)));
-    scope.value = selected;
   }
+  scope.value = selected && keys.includes(selected) ? selected : "";
   $("#source").textContent = data.source === "central_collector" ? "中央采集" : "本地文件";
   renderSummary();
   renderMetrics();
@@ -1113,6 +1191,19 @@ async function loadDashboard(force = false) {
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const data = await response.json();
     if (request !== state.request) return;
+    const deploymentKeys = new Set(data.deployment_keys || data.deployments.map((item) => item.deployment_key));
+    if (scope && !deploymentKeys.has(scope)) {
+      $("#scope-filter").value = "";
+      $("#search-input").value = "";
+      $("#status-filter").value = "all";
+      state.scope = "";
+      state.expanded = false;
+      state.page = 1;
+      if ($("#detail-modal").open) $("#detail-modal").close();
+      if ($("#incident-modal").open) $("#incident-modal").close();
+      void loadDashboard(true);
+      return;
+    }
     renderDashboard(data);
     $("#load-error").hidden = true;
     $("#refresh-status").textContent = `${formatTime(data.generated_at)} 更新`;
@@ -1199,10 +1290,10 @@ document.addEventListener("click", (event) => {
   } else if (node) {
     if (element.closest("#node-matrix")) {
       $("#node-search").value = "";
-      if (element.querySelector(".square.healthy")) state.nodeView = "all";
+      if (element.classList.contains("healthy")) state.nodeView = "all";
     }
     state.nodeId = node;
-    state.selectedService = null;
+    state.selectedService = serviceId || null;
     renderDetail();
     $("#node-list [aria-pressed=true]")?.scrollIntoView({block: "nearest"});
   } else if (role) {
@@ -1252,6 +1343,9 @@ document.addEventListener("click", (event) => {
 $("#incident-modal").addEventListener("close", () => {
   state.selectedIncident = null;
   state.detail = null;
+  state.chartDetails.clear();
+  state.chartDetailRequests.clear();
+  state.chartDetailErrors.clear();
   state.chartIncidentModalIndex = null;
 });
 

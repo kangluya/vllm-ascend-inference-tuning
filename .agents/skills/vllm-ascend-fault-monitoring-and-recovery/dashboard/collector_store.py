@@ -17,11 +17,8 @@ MONITOR_STATUSES = {
     "recovered_observed",
 }
 AGENT_STATUSES = {
-    "detected",
     "processing",
     "waiting_for_user",
-    "recovering",
-    "validating",
     "failed",
     "recovered",
     "recovered_degraded",
@@ -182,6 +179,18 @@ def _newer_or_equal(incoming: Mapping[str, Any], current: Mapping[str, Any]) -> 
     return incoming_time >= current_time
 
 
+def _effective_status(value: Mapping[str, Any]) -> str | None:
+    monitor_status = str(value.get("monitor_status") or "")
+    if monitor_status == "recovered_observed":
+        return monitor_status
+    return (
+        str(value.get("agent_status") or "")
+        or monitor_status
+        or str(value.get("status") or "")
+        or None
+    )
+
+
 def _incident_update_from_event(
     payload: Mapping[str, Any], current_incident: Mapping[str, Any]
 ) -> dict[str, Any]:
@@ -201,7 +210,6 @@ def _incident_update_from_event(
         "last_event_source": source,
     }
     for field in (
-        "status",
         "service",
         "node",
         "recovery_group",
@@ -218,45 +226,73 @@ def _incident_update_from_event(
             incoming[field] = payload[field]
     if source == "monitor" and status is not None:
         incoming["monitor_status"] = status
+    if source in {"pi_agent", "user"} and status is not None:
+        incoming["agent_status"] = status
     if event_type == "incident_detected" and not current_incident.get("detected_at"):
         incoming["detected_at"] = occurred_at
     elif event_type in {"recovered_observed", "recovered"} and not current_incident.get(
         "recovered_at"
     ):
         incoming["recovered_at"] = occurred_at
-    if source in {"pi_agent", "user"} and status is not None:
-        incoming["agent_status"] = status
     return incoming
 
 
 def _merge_incident(
-    current: Mapping[str, Any], incoming: Mapping[str, Any]
+    current: Mapping[str, Any],
+    incoming: Mapping[str, Any],
+    *,
+    source: str = "",
 ) -> dict[str, Any]:
     merged = dict(current)
-    if _newer_or_equal(incoming, current):
-        for key, value in incoming.items():
-            if value is not None:
-                merged[key] = value
-    else:
-        for key in (
-            "diagnosis",
-            "recovery_plan",
-            "recovery",
-            "validation",
-            "detected_at",
-            "service",
-            "node",
-            "recovery_group",
-            "affected_services",
-            "signals",
-            "confirmation_count",
-            "first_failed_at",
-            "auto_recovery",
-            "monitor_status",
+    incoming_newer = _newer_or_equal(incoming, current)
+
+    if source in {"pi_agent", "user"}:
+        if incoming_newer:
+            for key, value in incoming.items():
+                if value is not None:
+                    merged[key] = value
+    elif source in {"monitor", "ssh_pull"}:
+        if incoming.get("monitor_status") is not None and (
+            incoming_newer or merged.get("monitor_status") is None
         ):
-            value = incoming.get(key)
-            if value is not None and merged.get(key) is None:
-                merged[key] = value
+            merged["monitor_status"] = incoming["monitor_status"]
+        if incoming_newer:
+            for key, value in incoming.items():
+                if key in {"agent_status", "status"}:
+                    continue
+                if value is not None:
+                    merged[key] = value
+        else:
+            for key in (
+                "detected_at",
+                "service",
+                "node",
+                "recovery_group",
+                "affected_services",
+                "signals",
+                "confirmation_count",
+                "first_failed_at",
+                "auto_recovery",
+            ):
+                value = incoming.get(key)
+                if value is not None and merged.get(key) is None:
+                    merged[key] = value
+        if incoming.get("agent_status") is not None and (
+            incoming_newer or merged.get("agent_status") is None
+        ):
+            merged["agent_status"] = incoming["agent_status"]
+            for key in ("diagnosis", "recovery_plan", "recovery", "validation", "evidence"):
+                if incoming.get(key) is not None:
+                    merged[key] = incoming[key]
+    else:
+        if incoming_newer:
+            for key, value in incoming.items():
+                if value is not None:
+                    merged[key] = value
+
+    effective = _effective_status(merged)
+    if effective:
+        merged["status"] = effective
     return merged
 
 
@@ -419,13 +455,23 @@ class SQLiteCollectorStore:
         return json.loads(row["payload_json"]) if row is not None else {}
 
     def _upsert_incident(
-        self, deployment_key: str, item: Mapping[str, Any]
+        self,
+        deployment_key: str,
+        item: Mapping[str, Any],
+        *,
+        source: str = "",
     ) -> dict[str, Any]:
         incident_id = _identifier(item.get("incident_id"), "incident_id")
         incoming = dict(item)
         incoming["deployment_key"] = deployment_key
+        if (
+            source in {"monitor", "ssh_pull"}
+            and incoming.get("status") in MONITOR_STATUSES
+            and not incoming.get("monitor_status")
+        ):
+            incoming["monitor_status"] = incoming["status"]
         current = self._current_incident(deployment_key, incident_id)
-        merged = _merge_incident(current, incoming)
+        merged = _merge_incident(current, incoming, source=source)
         updated_at = str(
             merged.get("updated_at")
             or merged.get("occurred_at")
@@ -498,7 +544,14 @@ class SQLiteCollectorStore:
                 )
                 for incident in incidents:
                     if isinstance(incident, Mapping) and incident.get("incident_id"):
-                        self._upsert_incident(deployment_key, incident)
+                        source = (
+                            "ssh_pull"
+                            if payload.get("collection_transport") == "ssh_pull"
+                            else "monitor"
+                        )
+                        self._upsert_incident(
+                            deployment_key, incident, source=source
+                        )
                 self._connection.commit()
         return {
             "accepted": accepted,
@@ -559,6 +612,25 @@ class SQLiteCollectorStore:
                         "incident_id": incident_id,
                         "event_key": row["event_key"],
                     }
+            if (
+                source == "monitor"
+                and event_type == "incident_observed"
+                and status == "detected"
+            ):
+                current = self._current_incident(deployment_key, incident_id)
+                if (
+                    current.get("monitor_status") == "detected"
+                    and current.get("signals") == payload.get("signals")
+                    and current.get("service") == payload.get("service")
+                    and current.get("node") == payload.get("node")
+                ):
+                    return {
+                        "accepted": True,
+                        "status": "coalesced",
+                        "deployment_key": deployment_key,
+                        "incident_id": incident_id,
+                        "event_key": key,
+                    }
             cursor = self._connection.execute(
                 """
                 INSERT OR IGNORE INTO incident_events (
@@ -585,7 +657,9 @@ class SQLiteCollectorStore:
                     deployment_key, incident_id
                 )
                 incoming = _incident_update_from_event(payload, current_incident)
-                self._upsert_incident(deployment_key, incoming)
+                self._upsert_incident(
+                    deployment_key, incoming, source=source
+                )
                 self._connection.commit()
         return {
             "accepted": True,
@@ -632,7 +706,11 @@ class SQLiteCollectorStore:
                 for payload, _, _ in events:
                     current = self._current_incident(deployment_key, incident_id)
                     incoming = _incident_update_from_event(payload, current)
-                    self._upsert_incident(deployment_key, incoming)
+                    self._upsert_incident(
+                        deployment_key,
+                        incoming,
+                        source=str(payload.get("source") or ""),
+                    )
             self._connection.commit()
             self._materialized_reconciled = True
 

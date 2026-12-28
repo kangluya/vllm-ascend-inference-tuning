@@ -108,6 +108,90 @@ class SSHPullCollectorTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_pull_preserves_agent_waiting_status_from_remote_incident_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+            snapshot = self._snapshot()
+            snapshot["collection_transport"] = "ssh_pull"
+            snapshot["incidents"] = [
+                {
+                    "incident_id": "incident-1",
+                    "deployment_key": "deployment-1",
+                    "service": "decode-0",
+                    "node": "node-a",
+                    "status": "waiting_for_user",
+                    "agent_status": "waiting_for_user",
+                    "updated_at": "2026-12-22T10:01:00+00:00",
+                    "signals": ["process_missing"],
+                }
+            ]
+
+            def runner(command, _timeout):
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps(snapshot), ""
+                )
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (1, 1))
+                incident = store.incident("deployment-1", "incident-1")
+                self.assertEqual(incident["status"], "waiting_for_user")
+                self.assertEqual(incident["agent_status"], "waiting_for_user")
+                self.assertIsNone(incident.get("monitor_status"))
+            finally:
+                store.close()
+
+    def test_stale_ssh_detected_snapshot_does_not_regress_agent_waiting(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+            snapshot = self._snapshot()
+            snapshot["collection_transport"] = "ssh_pull"
+            snapshot["incidents"] = [
+                {
+                    "incident_id": "incident-1",
+                    "deployment_key": "deployment-1",
+                    "service": "decode-0",
+                    "node": "node-a",
+                    "status": "detected",
+                    "updated_at": "2026-12-22T10:00:00+00:00",
+                    "signals": ["process_missing"],
+                }
+            ]
+
+            def runner(command, _timeout):
+                return subprocess.CompletedProcess(
+                    command, 0, json.dumps(snapshot), ""
+                )
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                store.ingest_event(
+                    {
+                        "event_id": "agent-waiting-1",
+                        "source": "pi_agent",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "diagnosis_completed",
+                        "status": "waiting_for_user",
+                        "occurred_at": "2026-12-22T10:01:00+00:00",
+                        "service": "decode-0",
+                        "node": "node-a",
+                        "signals": ["process_missing"],
+                    }
+                )
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (1, 1))
+                incident = store.incident("deployment-1", "incident-1")
+                self.assertEqual(incident["status"], "waiting_for_user")
+                self.assertEqual(incident["agent_status"], "waiting_for_user")
+                self.assertEqual(incident["monitor_status"], "detected")
+                self.assertEqual(len(incident["timeline"]), 1)
+            finally:
+                store.close()
+
     def test_failed_poll_keeps_last_snapshot_and_marks_collection_unreachable(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

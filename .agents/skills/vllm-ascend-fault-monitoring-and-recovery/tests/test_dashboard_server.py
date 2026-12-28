@@ -654,7 +654,7 @@ class DashboardRepositoryTests(unittest.TestCase):
                     next(
                         item["count"]
                         for item in metrics["recovery_duration_buckets"]
-                        if item["label"] == "3 - 5 分钟"
+                        if item["label"] == "< 10 分钟"
                     ),
                     1,
                 )
@@ -741,7 +741,7 @@ class DashboardRepositoryTests(unittest.TestCase):
                 metrics = scoped["fault_metrics"]
                 items = [i for day in metrics["daily_incidents"] for i in day["incidents"]]
                 self.assertEqual(len(items), 2)
-                self.assertEqual(items[0]["duration_bucket"], 2)
+                self.assertEqual(items[0]["duration_bucket"], 0)
                 self.assertNotIn("duration_bucket", items[1])
             finally:
                 store.close()
@@ -787,6 +787,60 @@ class DashboardRepositoryTests(unittest.TestCase):
                 self.assertEqual(incident["recovery_group"], "decode-group")
                 self.assertEqual(incident["affected_services"], ["decode-0"])
                 self.assertEqual(incident["updated_at"], "2026-12-22T10:00:05+00:00")
+            finally:
+                store.close()
+
+    def test_monitor_detected_cannot_regress_agent_waiting_state(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_event(
+                    {
+                        "event_id": "relay-event-1",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "incident_detected",
+                        "status": "detected",
+                        "occurred_at": "2026-12-22T10:00:00+00:00",
+                        "service": "decode-0",
+                        "node": "node-a",
+                        "signals": ["process_missing"],
+                    }
+                )
+                store.ingest_event(
+                    {
+                        "event_id": "agent-waiting-1",
+                        "source": "pi_agent",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "diagnosis_completed",
+                        "status": "waiting_for_user",
+                        "occurred_at": "2026-12-22T10:01:00+00:00",
+                    }
+                )
+                result = store.ingest_event(
+                    {
+                        "event_id": "ssh-detected-1",
+                        "source": "monitor",
+                        "transport": "ssh_pull",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "incident_observed",
+                        "status": "detected",
+                        "occurred_at": "2026-12-22T10:02:00+00:00",
+                        "service": "decode-0",
+                        "node": "node-a",
+                        "signals": ["process_missing"],
+                    }
+                )
+
+                incident = store.incident("deployment-1", "incident-1")
+                self.assertEqual(result["status"], "coalesced")
+                self.assertEqual(incident["status"], "waiting_for_user")
+                self.assertEqual(incident["agent_status"], "waiting_for_user")
+                self.assertEqual(incident["monitor_status"], "detected")
+                self.assertEqual(len(incident["timeline"]), 2)
             finally:
                 store.close()
 

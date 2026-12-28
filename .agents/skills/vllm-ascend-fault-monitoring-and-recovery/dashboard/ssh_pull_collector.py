@@ -18,9 +18,13 @@ from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 try:
-    from .collector_store import MONITOR_STATUSES, SQLiteCollectorStore
+    from .collector_store import (
+        AGENT_STATUSES,
+        MONITOR_STATUSES,
+        SQLiteCollectorStore,
+    )
 except ImportError:  # Direct script execution.
-    from collector_store import MONITOR_STATUSES, SQLiteCollectorStore
+    from collector_store import AGENT_STATUSES, MONITOR_STATUSES, SQLiteCollectorStore
 
 LOGGER = logging.getLogger("fault_monitor_ssh_pull")
 IDENTIFIER = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
@@ -40,6 +44,13 @@ MONITOR_INCIDENT_FIELDS = (
     "confirmation_count",
     "first_failed_at",
     "auto_recovery",
+    "agent_status",
+    "event_version",
+    "diagnosis",
+    "recovery_plan",
+    "recovery",
+    "validation",
+    "evidence",
 )
 
 
@@ -229,15 +240,24 @@ def _monitor_incident(value: Mapping[str, Any]) -> dict[str, Any]:
         if value.get(key) is not None
     }
     status = str(value.get("status") or "")
-    if status in MONITOR_STATUSES:
-        incident["status"] = status
+    monitor_status = str(value.get("monitor_status") or "")
+    if monitor_status in MONITOR_STATUSES:
+        incident["monitor_status"] = monitor_status
+    elif status in MONITOR_STATUSES:
         incident["monitor_status"] = status
+
+    agent_status = str(value.get("agent_status") or "")
+    if agent_status in AGENT_STATUSES:
+        incident["agent_status"] = agent_status
+    elif status in AGENT_STATUSES:
+        incident["agent_status"] = status
+
     return incident
 
 
 def _monitor_event(
     incident: Mapping[str, Any], target_id: str, observed_at: str
-) -> dict[str, Any]:
+) -> dict[str, Any] | None:
     material = {
         "target_id": target_id,
         "incident": dict(incident),
@@ -246,6 +266,8 @@ def _monitor_event(
         json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
     ).hexdigest()[:40]
     status = str(incident.get("monitor_status") or "")
+    if not status:
+        return None
     event_type = (
         "recovered_observed" if status == "recovered_observed" else "incident_observed"
     )
@@ -266,6 +288,7 @@ def _monitor_event(
             if status == "recovered_observed"
             else "中央服务器通过 SSH 同步故障事件"
         ),
+        "status": status,
     }
     for field in (
         "status",
@@ -356,9 +379,9 @@ class SSHPullCollector:
         self.store.ingest_snapshot(snapshot)
         observed_at = str(snapshot.get("observed_at") or "")
         for incident in incidents:
-            self.store.ingest_event(
-                _monitor_event(incident, target.target_id, observed_at)
-            )
+            event = _monitor_event(incident, target.target_id, observed_at)
+            if event is not None:
+                self.store.ingest_event(event)
 
     def poll_deployment(self, target: Target, deployment: Deployment) -> bool:
         try:

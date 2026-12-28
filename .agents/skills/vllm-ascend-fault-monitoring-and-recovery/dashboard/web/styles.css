@@ -300,15 +300,12 @@ dialog::backdrop { background: #0d1c3b66; backdrop-filter: blur(3px) }
 .node-legend { display: flex; flex-wrap: wrap; gap: 12px; font-size: 12px; color: #4a5b70 }
 .node-legend span { display: flex; align-items: center; gap: 4px }
 .node-legend i { width: 9px; height: 9px; border-radius: 3px }
-#node-matrix { display: grid; grid-template-columns: repeat(auto-fill, minmax(128px, 1fr)); gap: 6px; max-height: 185px; overflow-y: auto; margin: 12px -3px 0; padding: 3px }
-.matrix-node {
-  display: flex; align-items: center; gap: 7px; min-width: 0; width: 100%;
-  padding: 6px 8px; border: 1px solid transparent; border-radius: 6px;
-  color: var(--text); text-align: left; font-size: 13px; font-weight: 600;
-}
-.matrix-node:hover, .matrix-node[aria-pressed="true"] { background: #ecf4ff; border-color: #bcd5fb }
-.matrix-node[aria-pressed="true"] { box-shadow: inset 3px 0 var(--blue) }
-.matrix-node-name { min-width: 0 }
+#node-matrix { display: grid; gap: 10px; max-height: 210px; overflow-y: auto; margin: 12px -3px 0; padding: 5px }
+.matrix-node-row { display: grid; grid-template-columns: minmax(110px, 38%) minmax(0, 1fr); align-items: start; gap: 12px }
+.matrix-node-name { min-width: 0; padding-top: 3px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 13px; font-weight: 600 }
+.instance-blocks { display: flex; flex-wrap: wrap; gap: 10px; padding: 4px }
+.square.instance-block { width: 22px; height: 22px; flex-shrink: 0; border: 1px solid #0000000d }
+.instance-block:focus-visible { outline-offset: 3px }
 .role-row { display: flex; align-items: start; margin-bottom: 8px; gap: 4px }
 .role-row:last-child { margin-bottom: 0 }
 .role-row > span, .role-row > button { font-size: 13px; font-weight: 600; width: 87px; line-height: 20px; flex-shrink: 0 }
@@ -637,7 +634,7 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere }
 @media (max-width: 960px) {
   #node-browser { grid-template-columns: minmax(0,1fr) }
   .matrix-panel { border-right: 0; border-bottom: 1px solid var(--line); padding: 12px }
-  #node-matrix { grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); max-height: 110px; margin-top: 8px }
+  #node-matrix { max-height: 180px; margin-top: 8px }
   #node-list { max-height: 156px }
   #model-grid { grid-template-columns: repeat(3, minmax(0, 1fr)) }
   .deployments .heading { flex-wrap: wrap }
@@ -674,7 +671,8 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere }
   .node-row span:nth-child(4) { display: none }
   #node-search { flex: 1; min-width: 124px }
   .node-toolbar .switch { flex-shrink: 0 }
-  .matrix-node { padding: 5px 6px; font-size: 12px }
+  .matrix-node-row { grid-template-columns: minmax(90px, 38%) minmax(0, 1fr); gap: 8px }
+  .matrix-node-name { font-size: 12px }
   .shell { padding-inline: 10px }
   main.shell, .charts { gap: 10px }
   .brand b { font-size: 20px }

@@ -30,11 +30,12 @@ UNKNOWN_SIGNALS = {"probe_execution_error"}
 STATIC_ROOT = Path(__file__).with_name("web")
 MAX_INGEST_BODY_BYTES = 2 * 1024 * 1024
 RECOVERY_DURATION_BUCKETS = (
-    ("< 1 分钟", 60),
-    ("1 - 3 分钟", 180),
-    ("3 - 5 分钟", 300),
-    ("5 - 10 分钟", 600),
-    (">= 10 分钟", None),
+    ("< 10 分钟", 10 * 60),
+    ("10 - 30 分钟", 30 * 60),
+    ("30 - 60 分钟", 60 * 60),
+    ("1 - 12 小时", 12 * 60 * 60),
+    ("12 - 24 小时", 24 * 60 * 60),
+    (">= 1 天", None),
 )
 FAULT_EPISODE_WINDOW_SECONDS = 120
 
