@@ -105,6 +105,8 @@ def _status_label(status: str) -> str:
         "recovered_observed": "已观察恢复",
         "recovered": "已恢复",
         "recovered_degraded": "降级恢复",
+        "scheduled_offline": "下线",
+        "starting": "启动中",
     }.get(status, status or "未知")
 
 
@@ -160,6 +162,13 @@ def _metric_records(
 ) -> dict[tuple[str, str], dict[str, Any]]:
     records: dict[tuple[str, str], dict[str, Any]] = {}
 
+    def _agent_recovery_is_automatic(value: Mapping[str, Any]) -> bool:
+        status = _text(value.get("agent_status")) or _text(value.get("status"))
+        if status not in {"recovered", "recovered_degraded"}:
+            return False
+        plan = value.get("recovery_plan")
+        return isinstance(plan, Mapping) and plan.get("requires_user_approval") is False
+
     def add(value: Mapping[str, Any], *, event_type: str = "") -> None:
         key = _metric_key(value)
         timestamp = _metric_time(value)
@@ -171,6 +180,9 @@ def _metric_records(
                 "identity": _metric_group_identity(value),
                 "detected": None,
                 "recovered": None,
+                "monitor_recovered": None,
+                "agent_recovered": None,
+                "automatic_recovered": None,
                 "metadata": {
                     "deployment_key": key[0],
                     "incident_id": key[1],
@@ -189,19 +201,51 @@ def _metric_records(
         if kind == "incident_detected":
             current = record["detected"]
             record["detected"] = timestamp if current is None else min(current, timestamp)
-        elif kind in {"recovered_observed", "recovered"}:
+        elif kind == "recovered_observed":
+            current = record["monitor_recovered"]
+            record["monitor_recovered"] = (
+                timestamp if current is None else min(current, timestamp)
+            )
             current = record["recovered"]
             record["recovered"] = timestamp if current is None else min(current, timestamp)
+        elif kind in {"recovered", "recovered_degraded"}:
+            current = record["recovered"]
+            record["recovered"] = timestamp if current is None else min(current, timestamp)
+            current = record["agent_recovered"]
+            record["agent_recovered"] = (
+                timestamp if current is None else min(current, timestamp)
+            )
+            if _agent_recovery_is_automatic(value):
+                current = record["automatic_recovered"]
+                record["automatic_recovered"] = (
+                    timestamp if current is None else min(current, timestamp)
+                )
 
     for event in events:
         add(event)
     for incident in incidents:
         add(incident, event_type="incident_detected")
-        if _text(incident.get("status")) in RESOLVED_STATES:
+        incident_status = _text(incident.get("status"))
+        agent_status = _text(incident.get("agent_status"))
+        if incident_status == "recovered_observed":
             add(
                 {
                     **incident,
-                    "event_type": _text(incident.get("status")),
+                    "event_type": "recovered_observed",
+                    "occurred_at": incident.get("recovered_at")
+                    or incident.get("updated_at"),
+                }
+            )
+        completed_agent_status = (
+            agent_status if agent_status in {"recovered", "recovered_degraded"}
+            else incident_status if incident_status in {"recovered", "recovered_degraded"}
+            else ""
+        )
+        if completed_agent_status:
+            add(
+                {
+                    **incident,
+                    "event_type": completed_agent_status,
                     "occurred_at": incident.get("recovered_at")
                     or incident.get("updated_at"),
                 }
@@ -254,11 +298,25 @@ def _group_metric_records(records: Mapping[tuple[str, str], Mapping[str, Any]]) 
         detected = min(value["detected"] for value in values)
         recovery_times = [value["recovered"] for value in values]
         recovered = max(recovery_times) if recovery_times and all(recovery_times) else None
+        agent_recovery_times = [value.get("agent_recovered") for value in values]
+        agent_recovered = (
+            max(agent_recovery_times)
+            if agent_recovery_times and all(agent_recovery_times)
+            else None
+        )
+        automatic_recovery_times = [value.get("automatic_recovered") for value in values]
+        automatic_recovered = (
+            max(automatic_recovery_times)
+            if automatic_recovery_times and all(automatic_recovery_times)
+            else None
+        )
         result.append(
             {
                 "metadata": metadata,
                 "detected": detected,
                 "recovered": recovered,
+                "agent_recovered": agent_recovered,
+                "automatic_recovered": automatic_recovered,
             }
         )
     return result
@@ -349,12 +407,15 @@ def _build_fault_metrics(
             for label, _ in RECOVERY_DURATION_BUCKETS
         ],
         "recovered_count": len(recovered_in_window),
+        "automatic_recovery_count": sum(
+            1 for episode in detected_in_window if episode["automatic_recovered"]
+        ),
         "unrecovered_count": max(
             0, len(detected_in_window) - len(recovered_in_window)
         ),
         "recovery_sample_count": len(durations),
         "average_duration_seconds": round(average, 1) if average is not None else None,
-        "recovery_duration_basis": "recovered_observed_or_recovered",
+        "recovery_duration_basis": "recovered_observed_or_agent_recovery",
     }
 
 
@@ -371,6 +432,7 @@ def _safe_service_config(service: Mapping[str, Any]) -> dict[str, Any]:
         "recovery_group",
         "recovery_scope",
         "depends_on",
+        "availability_schedule",
     )
     return {key: service[key] for key in keys if key in service}
 
@@ -519,7 +581,10 @@ class DashboardRepository:
             has_unknown_incident = any(
                 item.get("panel_status") == "unknown" for item in related_incidents
             )
-            if has_fault_incident or any(signals) and not set(signals).issubset(
+            availability_status = _text(result.get("availability_status"))
+            if availability_status in {"scheduled_offline", "starting"}:
+                status = availability_status
+            elif has_fault_incident or any(signals) and not set(signals).issubset(
                 UNKNOWN_SIGNALS
             ):
                 status = "fault"
@@ -538,6 +603,7 @@ class DashboardRepository:
                 {
                     "service_id": service_id,
                     "config": _safe_service_config(service),
+                    "availability_status": availability_status or None,
                     "status": status,
                     "status_label": _status_label(status),
                     "signals": signals,
@@ -607,6 +673,10 @@ class DashboardRepository:
             status = "fault"
         elif unknown_incidents or any(item["status"] == "unknown" for item in services):
             status = "unknown"
+        elif services and all(item["status"] == "scheduled_offline" for item in services):
+            status = "scheduled_offline"
+        elif any(item["status"] == "starting" for item in services):
+            status = "starting"
         elif monitor_stale:
             status = "attention"
         elif _text(state.get("status")) in {"running", "starting"}:
@@ -794,6 +864,7 @@ class CollectorDashboardRepository:
             has_unknown = any(
                 incident.get("panel_status") == "unknown" for incident in related
             )
+            availability_status = _text(item.get("availability_status"))
             observation = _as_dict(item.get("observation"))
             probe_results = _as_dict(
                 item.get("probe_results") or observation.get("probe_results")
@@ -811,7 +882,9 @@ class CollectorDashboardRepository:
             )
             if signals_from_previous_round:
                 signals = previous_signals
-            if has_fault or signals and not set(signals).issubset(UNKNOWN_SIGNALS):
+            if availability_status in {"scheduled_offline", "starting"}:
+                status = availability_status
+            elif has_fault or signals and not set(signals).issubset(UNKNOWN_SIGNALS):
                 status = "fault"
             elif has_unknown or signals or inconclusive:
                 status = "unknown"
@@ -831,6 +904,7 @@ class CollectorDashboardRepository:
                 {
                     "service_id": service_id,
                     "config": config,
+                    "availability_status": availability_status or None,
                     "status": status,
                     "status_label": _status_label(status),
                     "signals": signals,
@@ -876,6 +950,10 @@ class CollectorDashboardRepository:
             item["status"] == "unknown" for item in services
         ):
             status = "unknown"
+        elif services and all(item["status"] == "scheduled_offline" for item in services):
+            status = "scheduled_offline"
+        elif any(item["status"] == "starting" for item in services):
+            status = "starting"
         elif monitor_stale:
             status = "attention"
         elif services:

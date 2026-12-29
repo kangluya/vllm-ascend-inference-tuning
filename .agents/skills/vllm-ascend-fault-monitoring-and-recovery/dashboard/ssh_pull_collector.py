@@ -435,6 +435,99 @@ def _monitor_event(
     return event
 
 
+def _service_availability(snapshot: Mapping[str, Any] | None) -> dict[str, dict[str, Any]]:
+    if not isinstance(snapshot, Mapping):
+        return {}
+    services = snapshot.get("services", [])
+    if not isinstance(services, list):
+        return {}
+    result: dict[str, dict[str, Any]] = {}
+    for service in services:
+        if not isinstance(service, Mapping):
+            continue
+        service_id = str(service.get("service_id") or "").strip()
+        if not service_id:
+            continue
+        config = service.get("config") if isinstance(service.get("config"), Mapping) else {}
+        result[service_id] = {
+            "status": str(service.get("availability_status") or "online"),
+            "node": config.get("host"),
+            "role": config.get("role"),
+        }
+    return result
+
+
+def _availability_events(
+    previous: Mapping[str, Any] | None,
+    current: Mapping[str, Any],
+    target_id: str,
+    previous_events: Sequence[Mapping[str, Any]] = (),
+) -> list[dict[str, Any]]:
+    """Build one event when scheduled availability changes state."""
+    previous_services = _service_availability(previous)
+    current_services = _service_availability(current)
+    occurred_at = str(current.get("observed_at") or "")
+    deployment_key = str(current.get("deployment_key") or "")
+    events: list[dict[str, Any]] = []
+    for service_id, service in current_services.items():
+        old = previous_services.get(service_id)
+        if old is None:
+            continue
+        previous_status = str(old.get("status") or "online")
+        current_status = service["status"]
+        event_type = ""
+        summary = ""
+        if current_status == "scheduled_offline" and previous_status != "scheduled_offline":
+            event_type = "service_offline"
+            summary = "服务进入计划下线状态"
+        elif current_status == "online":
+            service_history = [
+                item for item in previous_events
+                if item.get("service_id") == service_id
+            ]
+            last_event = service_history[-1] if service_history else None
+            was_offline = (
+                previous_status == "scheduled_offline"
+                or (
+                    previous_status == "starting"
+                    and isinstance(last_event, Mapping)
+                    and last_event.get("event_type") == "service_offline"
+                )
+            )
+            if was_offline:
+                event_type = "service_online"
+                summary = "服务重新上线并通过基础探针"
+        if not event_type:
+            continue
+        material = {
+            "deployment_key": deployment_key,
+            "service_id": service_id,
+            "status": current_status,
+            "occurred_at": occurred_at,
+        }
+        event = {
+            "event_id": "availability-"
+            + hashlib.sha256(
+                json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:40],
+            "source": "monitor",
+            "transport": "ssh_pull",
+            "actor_id": target_id,
+            "deployment_key": deployment_key,
+            "service_id": service_id,
+            "event_type": event_type,
+            "status": current_status,
+            "previous_status": previous_status,
+            "occurred_at": occurred_at,
+            "summary": summary,
+        }
+        for field in ("node", "role"):
+            if service.get(field) is not None:
+                event[field] = service[field]
+        events.append(event)
+    return events
+
+
 class SSHPullCollector:
     def __init__(
         self,
@@ -504,6 +597,10 @@ class SSHPullCollector:
             for item in raw_incidents
             if isinstance(item, Mapping) and item.get("incident_id")
         ]
+        previous_snapshot = self.store.snapshot(deployment.deployment_key)
+        previous_availability_events = self.store.availability_events(
+            deployment.deployment_key
+        )
         previous_incidents = {
             str(incident.get("incident_id")): self.store.incident(
                 deployment.deployment_key, str(incident.get("incident_id"))
@@ -514,7 +611,15 @@ class SSHPullCollector:
         snapshot["incidents"] = incidents
         snapshot["collection_transport"] = "ssh_pull"
         snapshot["collection_target_id"] = target.target_id
-        self.store.ingest_snapshot(snapshot)
+        stored = self.store.ingest_snapshot(snapshot)
+        if stored.get("status") == "stored":
+            for availability_event in _availability_events(
+                previous_snapshot,
+                snapshot,
+                target.target_id,
+                previous_availability_events,
+            ):
+                self.store.ingest_availability_event(availability_event)
         observed_at = str(snapshot.get("observed_at") or "")
         for incident in incidents:
             agent_event = _agent_event(

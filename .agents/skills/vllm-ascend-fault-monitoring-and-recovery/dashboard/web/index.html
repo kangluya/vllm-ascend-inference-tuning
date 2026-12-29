@@ -47,6 +47,10 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7v6m0 4v.1"/></svg>
           <span>异常模型</span><strong id="kpi-fault">—</strong>
         </button>
+        <button type="button" class="kpi offline" data-kpi="offline" title="当前处于配置下线时段的部署">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M8 12h8"/></svg>
+          <span>未上线模型</span><strong id="kpi-offline">—</strong>
+        </button>
         <button type="button" class="kpi amber" data-kpi="unknown" title="状态未知、需关注或无数据的部署">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 4a2 2 0 0 1 3.4 0L22 18.5a1.7 1.7 0 0 1-1.5 2.5h-17A1.7 1.7 0 0 1 2 18.5zM12 9v4m0 4v.1"/></svg>
           <span>待确认</span><strong id="kpi-unknown">—</strong>
@@ -55,9 +59,9 @@
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg>
           <span>未恢复事件</span><strong id="kpi-incidents">—</strong>
         </button>
-        <button type="button" class="kpi blue" data-kpi="rate" title="所选周期内首次发现且已有恢复时间的事件比例，含观察恢复与降级恢复">
+        <button type="button" class="kpi blue" data-kpi="rate" title="所选周期内首次发现且由 Agent 完成恢复验收的事件比例">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16h17M9 15v-3m5 3V8m5 7V4"/></svg>
-          <span>已恢复占比</span><strong id="kpi-rate">—</strong>
+          <span>自动恢复率</span><strong id="kpi-rate">—</strong>
         </button>
       </section>
 
@@ -94,7 +98,7 @@
           </table>
         </div>
         <div id="deployment-empty" class="empty-state" hidden></div>
-        <footer><span class="key" hidden><i></i>无事件记录<i></i>异常<i></i>待确认<i></i>未监控</span>
+        <footer><span class="key" hidden><i></i>无事件记录<i></i>异常<i></i>待确认<i></i>未上线</span>
           <nav id="pages" aria-label="部署列表翻页"></nav>
         </footer>
       </section>

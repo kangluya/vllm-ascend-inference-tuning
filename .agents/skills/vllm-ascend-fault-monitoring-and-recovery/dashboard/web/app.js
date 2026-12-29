@@ -49,6 +49,8 @@ const STATUS_LABELS = {
   running: "进行中",
   completed: "已完成",
   unreachable: "采集不可达",
+  scheduled_offline: "下线",
+  starting: "恢复中",
 };
 
 const STATUS_TONES = {
@@ -65,6 +67,8 @@ const STATUS_TONES = {
   pending: "no_data",
   idle: "no_data",
   failed: "fault",
+  scheduled_offline: "no_data",
+  starting: "attention",
 };
 
 const OUTCOME_LABELS = {
@@ -129,10 +133,11 @@ const SIGNAL_TYPES = {
   container_exited: "容器异常", container_not_running: "容器异常", docker_runtime_error: "容器异常",
   ssh_unreachable: "节点不可达", readiness_failed: "就绪检查失败", service_log_error: "日志异常",
   business_failed: "业务探测失败", probe_execution_error: "探针执行异常",
+  startup_timeout: "启动观察超时",
 };
 const CHART_COLORS = ["#2065ef", "#7951ea", "#13b9b4", "#f6a23c", "#95a6bf"];
 const EMPTY = '<div class="empty-state">所选周期内暂无异常记录</div>';
-const RATE_NOTE = "按首次发现统计，恢复时间包含监控观察到的恢复和降级恢复。";
+const RATE_NOTE = "恢复时长按首次发现统计，包含监控观察恢复和 Agent 完成恢复；自动恢复率只统计 Agent 无需用户确认并完成验收的事件。";
 const shortClock = new Intl.DateTimeFormat("zh-CN", {hour: "2-digit", minute: "2-digit", hour12: false});
 const progressClock = new Intl.DateTimeFormat("zh-CN", {
   month: "2-digit",
@@ -189,15 +194,20 @@ function category(incident) {
 function renderSummary() {
   const {summary, fault_metrics: metrics} = state.data;
   const open = state.incidents.filter((i) => !incidentIsResolved(i));
-  const uncertain = state.data.deployments.filter((d) => !["fault", "healthy"].includes(d.status));
+  const uncertain = state.data.deployments.filter((d) =>
+    !["fault", "healthy", "scheduled_offline", "starting"].includes(d.status)
+  );
   $("#kpi-deployments").textContent = summary.deployment_count;
   $("#kpi-healthy").textContent = summary.healthy_count;
   $("#kpi-fault").textContent = summary.fault_count;
   $("#kpi-unknown").textContent = uncertain.length;
   $("#kpi-incidents").textContent = open.length;
+  $("#kpi-offline").textContent = state.data.deployments.filter(
+    (deployment) => deployment.status === "scheduled_offline"
+  ).length;
   $("#kpi-rate").textContent = metrics.total_detected_count
-    ? `${Number((100 * metrics.recovered_count / metrics.total_detected_count).toFixed(1))}%` : "—";
-  $("#kpi-rate").parentElement.title = `${metrics.recovered_count} / ${metrics.total_detected_count} 起。${RATE_NOTE}`;
+    ? `${Number((100 * metrics.automatic_recovery_count / metrics.total_detected_count).toFixed(1))}%` : "—";
+  $("#kpi-rate").parentElement.title = `${metrics.automatic_recovery_count} / ${metrics.total_detected_count} 起。${RATE_NOTE}`;
 }
 
 function renderDaily(days) {
@@ -598,6 +608,12 @@ function timelineContext(event) {
 }
 
 function probeEmptyMessage(service) {
+  if (service?.availability_status === "scheduled_offline") {
+    return "当前处于计划下线时段，监控进程未执行服务探针。";
+  }
+  if (service?.availability_status === "starting") {
+    return "服务正在启动观察期，探针异常暂不创建故障事件。";
+  }
   if (!service?.has_recorded_probe) {
     if (service?.probe_round_status === "running") {
       return "当前轮次正在探测，请等待监控进程完成下一轮巡检后查看最新结果。";
@@ -764,7 +780,8 @@ function eventList(incidents) {
 }
 
 const NODE_STATES = {
-  healthy: "正常", fault: "异常", recovering: "恢复中", unknown: "待确认",
+  healthy: "正常", fault: "异常", recovering: "恢复中", starting: "恢复中",
+  scheduled_offline: "下线", unknown: "待确认",
 };
 
 function nodeHint(node) {
@@ -777,12 +794,13 @@ function nodeHint(node) {
 }
 
 function renderMatrix(nodes) {
-  const counts = {healthy: 0, fault: 0, recovering: 0, unknown: 0};
+  const counts = {healthy: 0, fault: 0, recovering: 0, scheduled_offline: 0, unknown: 0};
   let missing = 0;
   for (const node of nodes) {
     for (const service of node.services) {
       const status = NODE_STATES[service.status] ? service.status : "unknown";
-      counts[status]++;
+      const visualStatus = status === "starting" ? "recovering" : status;
+      counts[visualStatus]++;
       if (!node.host) missing++;
     }
   }
@@ -809,10 +827,11 @@ function renderMatrix(nodes) {
       a.service.service_id.localeCompare(b.service.service_id) || a.node.name.localeCompare(b.node.name)
     ).map(({node, service}) => {
       const status = NODE_STATES[service.status] ? service.status : "unknown";
+      const visualStatus = status === "starting" ? "recovering" : status;
       const hint = escapeHtml([node.name, service.service_id, NODE_STATES[status],
         ...(service.signals || []).map((signal) => SIGNAL_TYPES[signal] || signal),
       ].join(" · "));
-      return `<button type="button" class="square instance-block ${status}"
+      return `<button type="button" class="square instance-block ${visualStatus}"
         data-node="${escapeHtml(node.id)}" data-service-id="${escapeHtml(service.service_id)}"
         title="${hint}" aria-label="${hint}"
         aria-pressed="${state.nodeId === node.id && state.selectedService === service.service_id}"></button>`;
@@ -843,7 +862,7 @@ function nodeRow(node) {
 function renderNodes(deployment, active) {
   const nodes = nodeInventory(deployment?.services || [], active);
   const order = new Map(active.map((i, index) => [i, index]));
-  const issues = nodes.filter((n) => n.status !== "healthy").sort((a, b) =>
+  const issues = nodes.filter((n) => !["healthy", "starting", "scheduled_offline"].includes(n.status)).sort((a, b) =>
     (order.get(a.incidents[0]) ?? Infinity) - (order.get(b.incidents[0]) ?? Infinity));
   const search = $("#node-search").value.trim().toLowerCase();
   if (!state.nodeView) state.nodeView = issues.length ? "issues" : "all";

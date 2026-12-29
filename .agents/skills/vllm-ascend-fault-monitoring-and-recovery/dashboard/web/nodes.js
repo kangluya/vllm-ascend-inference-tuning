@@ -7,12 +7,17 @@ export function roleOf(service) {
 
 function nodeStatus(node) {
   const stages = node.incidents.map((i) => i.agent_status || i.status);
+  const serviceStatuses = node.services.map((service) => service.status);
   const failed = node.services.some((s) => s.status === "fault");
   if (stages.some((s) => s === "failed" || s === "waiting_for_user")) return "fault";
   if (stages.length && stages.every((s) => s === "recovering" || s === "validating")) {
     return "recovering";
   }
   if (failed || node.incidents.some((i) => i.panel_status !== "unknown")) return "fault";
+  if (serviceStatuses.length && serviceStatuses.every((s) => s === "scheduled_offline")) {
+    return "scheduled_offline";
+  }
+  if (serviceStatuses.some((s) => s === "starting")) return "starting";
   if (stages.length || node.services.some((s) => s.status !== "healthy")) return "unknown";
   return "healthy";
 }

@@ -346,6 +346,21 @@ class SQLiteCollectorStore:
                 CREATE INDEX IF NOT EXISTS idx_incident_events_incident
                     ON incident_events (deployment_key, incident_id, occurred_at);
 
+                CREATE TABLE IF NOT EXISTS availability_events (
+                    event_key TEXT PRIMARY KEY,
+                    deployment_key TEXT NOT NULL,
+                    service_id TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    previous_status TEXT,
+                    occurred_at TEXT NOT NULL,
+                    received_at TEXT NOT NULL,
+                    payload_json TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_availability_events_deployment
+                    ON availability_events (deployment_key, occurred_at);
+
                 CREATE TABLE IF NOT EXISTS collection_targets (
                     deployment_key TEXT PRIMARY KEY,
                     target_id TEXT NOT NULL,
@@ -559,6 +574,76 @@ class SQLiteCollectorStore:
             "deployment_key": deployment_key,
             "sequence": sequence,
         }
+
+    def snapshot(self, deployment_key: str) -> dict[str, Any] | None:
+        deployment_key = _identifier(deployment_key, "deployment_key")
+        with self._lock:
+            row = self._connection.execute(
+                """
+                SELECT payload_json, received_at FROM monitor_snapshots
+                WHERE deployment_key = ?
+                """,
+                (deployment_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        payload = json.loads(row["payload_json"])
+        payload["_received_at"] = row["received_at"]
+        return payload
+
+    def ingest_availability_event(self, value: Any) -> dict[str, Any]:
+        payload = _mapping(value, "availability event")
+        event_key = _event_key(payload)
+        deployment_key = _identifier(payload.get("deployment_key"), "deployment_key")
+        service_id = _identifier(payload.get("service_id"), "service_id")
+        event_type = _identifier(payload.get("event_type"), "event_type")
+        status = str(payload.get("status") or "").strip()
+        if not status:
+            raise CollectorValidationError("availability event status is required")
+        occurred_at = str(payload.get("occurred_at") or utc_now())
+        received_at = utc_now()
+        with self._lock:
+            cursor = self._connection.execute(
+                """
+                INSERT OR IGNORE INTO availability_events (
+                    event_key, deployment_key, service_id, event_type, status,
+                    previous_status, occurred_at, received_at, payload_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    event_key,
+                    deployment_key,
+                    service_id,
+                    event_type,
+                    status,
+                    payload.get("previous_status"),
+                    occurred_at,
+                    received_at,
+                    _json(payload),
+                ),
+            )
+            self._connection.commit()
+        return {
+            "accepted": True,
+            "status": "duplicate" if cursor.rowcount == 0 else "stored",
+            "deployment_key": deployment_key,
+            "service_id": service_id,
+            "event_key": event_key,
+        }
+
+    def availability_events(
+        self, deployment_key: str | None = None
+    ) -> list[dict[str, Any]]:
+        query = "SELECT payload_json FROM availability_events"
+        parameters: tuple[Any, ...] = ()
+        if deployment_key is not None:
+            deployment_key = _identifier(deployment_key, "deployment_key")
+            query += " WHERE deployment_key = ?"
+            parameters = (deployment_key,)
+        query += " ORDER BY occurred_at, received_at"
+        with self._lock:
+            rows = self._connection.execute(query, parameters).fetchall()
+        return [json.loads(row["payload_json"]) for row in rows]
 
     def ingest_event(self, value: Any) -> dict[str, Any]:
         payload = _mapping(value, "event")

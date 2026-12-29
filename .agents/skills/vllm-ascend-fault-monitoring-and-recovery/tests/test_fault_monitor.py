@@ -3,6 +3,7 @@ import json
 import tempfile
 import unittest
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -814,6 +815,71 @@ class FaultMonitorTests(unittest.TestCase):
                         }
                     ]
                 }
+            )
+
+    def test_availability_schedule_has_startup_observation_window(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest_path = root / "monitor-manifest.json"
+            service = {
+                "service_id": "decode-0",
+                "host": "node-a",
+                "container": "decode-0",
+                "process_check_command": ["docker", "exec", "decode-0", "true"],
+                "availability_schedule": {
+                    "timezone": "UTC",
+                    "windows": [{"start": "08:00", "end": "22:00"}],
+                    "startup_grace_period_seconds": 3600,
+                },
+            }
+            atomic_write_json(
+                manifest_path,
+                {"deployment_key": "deployment-1", "services": [service]},
+            )
+            monitor = Monitor(manifest_path)
+
+            starting = monitor._availability_for_service(
+                service, datetime(2026, 12, 24, 8, 30, tzinfo=timezone.utc)
+            )
+            self.assertEqual(starting["status"], "starting")
+            self.assertTrue(starting["suppress_incidents"])
+
+            expired = monitor._availability_for_service(
+                service, datetime(2026, 12, 24, 9, 1, tzinfo=timezone.utc)
+            )
+            self.assertEqual(expired["status"], "fault")
+            self.assertFalse(expired["suppress_incidents"])
+
+            offline = monitor._availability_for_service(
+                service, datetime(2026, 12, 24, 23, 0, tzinfo=timezone.utc)
+            )
+            self.assertEqual(offline["status"], "scheduled_offline_pending")
+            self.assertTrue(offline["suppress_incidents"])
+            self.assertTrue(offline["scheduled_offline_pending"])
+
+            self.assertFalse(
+                monitor._scheduled_offline_probe_unhealthy(
+                    {
+                        "signals": [],
+                        "observation": {
+                            "probe_results": {
+                                "process": {"outcome": "ok", "kind": "process_found"},
+                            }
+                        },
+                    }
+                )
+            )
+            self.assertTrue(
+                monitor._scheduled_offline_probe_unhealthy(
+                    {
+                        "signals": ["process_missing"],
+                        "observation": {
+                            "probe_results": {
+                                "process": {"outcome": "failed", "kind": "process_not_found"},
+                            }
+                        },
+                    }
+                )
             )
 
     def test_multiple_monitors_use_isolated_deployment_roots(self) -> None:

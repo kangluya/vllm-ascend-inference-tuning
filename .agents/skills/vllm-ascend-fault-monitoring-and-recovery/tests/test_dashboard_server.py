@@ -633,6 +633,31 @@ class DashboardRepositoryTests(unittest.TestCase):
                     }
                 )
 
+                monitor_only_metrics = CollectorDashboardRepository(store).dashboard()[
+                    "fault_metrics"
+                ]
+                self.assertEqual(monitor_only_metrics["recovered_count"], 1)
+                self.assertEqual(monitor_only_metrics["automatic_recovery_count"], 0)
+
+                store.ingest_event(
+                    {
+                        "event_id": "agent-recovered",
+                        "source": "pi_agent",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-recovered",
+                        "event_type": "recovered",
+                        "status": "recovered",
+                        "occurred_at": recovered_at,
+                        "service": "decode-1",
+                        "signals": ["readiness_failed"],
+                        "recovery_plan": {
+                            "strategy": "restart_service",
+                            "requires_user_approval": False,
+                            "steps": [{"title": "重启服务", "status": "completed"}],
+                        },
+                    }
+                )
+
                 metrics = CollectorDashboardRepository(store).dashboard()[
                     "fault_metrics"
                 ]
@@ -653,6 +678,7 @@ class DashboardRepositoryTests(unittest.TestCase):
                 )
                 self.assertEqual(metrics["total_detected_count"], 2)
                 self.assertEqual(metrics["recovered_count"], 1)
+                self.assertEqual(metrics["automatic_recovery_count"], 1)
                 self.assertEqual(metrics["unrecovered_count"], 1)
                 self.assertEqual(metrics["recovery_sample_count"], 1)
                 self.assertEqual(

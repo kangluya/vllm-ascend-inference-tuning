@@ -24,9 +24,10 @@ import urllib.request
 import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 LOGGER = logging.getLogger("vllm_fault_monitor")
 # Resolved states release the recovery group for a new incident. The monitor
@@ -62,6 +63,8 @@ MAX_INCIDENT_EVIDENCE = 100
 SOFT_SIGNAL_CONFIRMATIONS = 3
 UNKNOWN_PROBE_CONFIRMATIONS = 3
 PROBE_EXECUTION_ERROR = "probe_execution_error"
+STARTUP_TIMEOUT = "startup_timeout"
+SCHEDULED_OFFLINE_PENDING = "scheduled_offline_pending"
 DEFAULT_PROBE_INTERVAL_SECONDS = 30.0
 DEFAULT_BUSINESS_PROBE_INTERVAL_SECONDS = 600.0
 DEFAULT_DEPLOYMENT_MODE = "container"
@@ -312,6 +315,60 @@ def _deployment_mode(service: Mapping[str, Any]) -> str:
     return str(service.get("deployment_mode") or DEFAULT_DEPLOYMENT_MODE).strip().lower()
 
 
+def _schedule_time(value: Any, field: str) -> int:
+    text = str(value or "")
+    match = re.fullmatch(r"([01][0-9]|2[0-3]):([0-5][0-9])", text)
+    if not match:
+        raise ValueError(f"{field} must use HH:MM format")
+    return int(match[1]) * 60 + int(match[2])
+
+
+def _validated_schedule(
+    value: Any, service_id: str
+) -> tuple[str, list[tuple[int, int]], float] | None:
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError(f"service {service_id} availability_schedule must be an object")
+    timezone_name = str(value.get("timezone") or "").strip()
+    if not timezone_name:
+        raise ValueError(f"service {service_id} availability_schedule requires timezone")
+    try:
+        ZoneInfo(timezone_name)
+    except ZoneInfoNotFoundError as exc:
+        raise ValueError(
+            f"service {service_id} availability_schedule has unknown timezone {timezone_name!r}"
+        ) from exc
+    raw_windows = value.get("windows")
+    if not isinstance(raw_windows, list) or not raw_windows:
+        raise ValueError(f"service {service_id} availability_schedule requires windows")
+    windows: list[tuple[int, int]] = []
+    for index, raw_window in enumerate(raw_windows):
+        if not isinstance(raw_window, Mapping):
+            raise ValueError(
+                f"service {service_id} availability_schedule.windows[{index}] must be an object"
+            )
+        start = _schedule_time(raw_window.get("start"), f"windows[{index}].start")
+        end = _schedule_time(raw_window.get("end"), f"windows[{index}].end")
+        if start >= end:
+            raise ValueError(
+                f"service {service_id} availability_schedule.windows[{index}] must not cross midnight"
+            )
+        windows.append((start, end))
+    windows.sort()
+    try:
+        grace_seconds = float(value.get("startup_grace_period_seconds", 3600))
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            f"service {service_id} startup_grace_period_seconds must be positive"
+        ) from exc
+    if grace_seconds <= 0:
+        raise ValueError(
+            f"service {service_id} startup_grace_period_seconds must be positive"
+        )
+    return timezone_name, windows, grace_seconds
+
+
 def validate_manifest(manifest: Mapping[str, Any]) -> None:
     services = manifest.get("services")
     if not isinstance(services, list):
@@ -332,6 +389,7 @@ def validate_manifest(manifest: Mapping[str, Any]) -> None:
             raise ValueError("each service in manifest must be an object")
         service_id = str(service.get("service_id") or service.get("container") or "unknown")
         deployment_mode = _deployment_mode(service)
+        _validated_schedule(service.get("availability_schedule"), service_id)
         if deployment_mode not in SUPPORTED_DEPLOYMENT_MODES:
             raise ValueError(
                 "service "
@@ -797,6 +855,7 @@ def _dashboard_service_config(service: Mapping[str, Any]) -> dict[str, Any]:
         "recovery_group",
         "recovery_scope",
         "depends_on",
+        "availability_schedule",
     )
     return {key: service[key] for key in keys if key in service}
 
@@ -842,6 +901,16 @@ class Monitor:
         self.state_path = self.root / "monitor-state.json"
         state = read_json(self.state_path, {})
         self.state = dict(state) if isinstance(state, dict) else {}
+        stored_availability = self.state.get("service_availability", {})
+        self.service_availability: dict[str, dict[str, Any]] = (
+            {
+                str(key): dict(value)
+                for key, value in stored_availability.items()
+                if isinstance(value, Mapping)
+            }
+            if isinstance(stored_availability, Mapping)
+            else {}
+        )
         heartbeat_count = self.state.get("heartbeat_count", 0)
         self.heartbeat_count = (
             heartbeat_count
@@ -876,6 +945,151 @@ class Monitor:
     def services(self) -> list[Mapping[str, Any]]:
         values = self.manifest.get("services", [])
         return [item for item in values if isinstance(item, dict)]
+
+    def _schedule_window(
+        self, service: Mapping[str, Any], now: datetime | None = None
+    ) -> dict[str, Any] | None:
+        service_id = str(service.get("service_id") or service.get("container") or "unknown")
+        validated = _validated_schedule(service.get("availability_schedule"), service_id)
+        if validated is None:
+            return None
+        timezone_name, windows, grace_seconds = validated
+        zone = ZoneInfo(timezone_name)
+        now_utc = now or datetime.now(timezone.utc)
+        local = now_utc.astimezone(zone)
+        minute = local.hour * 60 + local.minute
+        active_window = next(
+            ((start, end) for start, end in windows if start <= minute < end),
+            None,
+        )
+        if active_window is None:
+            return {
+                "active": False,
+                "timezone": timezone_name,
+                "grace_seconds": grace_seconds,
+                "now": now_utc,
+            }
+        start_minute, end_minute = active_window
+        start_local = local.replace(
+            hour=start_minute // 60,
+            minute=start_minute % 60,
+            second=0,
+            microsecond=0,
+        )
+        window_key = (
+            f"{local.date().isoformat()}:{start_minute:04d}-{end_minute:04d}:"
+            f"{timezone_name}"
+        )
+        return {
+            "active": True,
+            "timezone": timezone_name,
+            "grace_seconds": grace_seconds,
+            "window_key": window_key,
+            "window_start": start_local.astimezone(timezone.utc),
+            "now": now_utc,
+        }
+
+    def _availability_for_service(
+        self, service: Mapping[str, Any], now: datetime | None = None
+    ) -> dict[str, Any]:
+        service_id = str(service.get("service_id") or service.get("container") or "unknown")
+        schedule = self._schedule_window(service, now)
+        if schedule is None:
+            self.service_availability.pop(service_id, None)
+            return {"status": "online", "suppress_incidents": False}
+        if not schedule["active"]:
+            runtime = self.service_availability.get(service_id, {})
+            if runtime.get("availability_status") != "scheduled_offline":
+                runtime["availability_status"] = SCHEDULED_OFFLINE_PENDING
+                runtime["schedule_timezone"] = schedule["timezone"]
+                runtime["offline_window_key"] = schedule.get("window_key")
+                self.service_availability[service_id] = runtime
+                return {
+                    "status": SCHEDULED_OFFLINE_PENDING,
+                    "suppress_incidents": True,
+                    "scheduled_offline_pending": True,
+                    "schedule": schedule,
+                }
+            return {
+                "status": "scheduled_offline",
+                "suppress_incidents": True,
+                "schedule": schedule,
+            }
+
+        runtime = self.service_availability.get(service_id, {})
+        if runtime.get("window_key") != schedule["window_key"]:
+            runtime = {
+                "window_key": schedule["window_key"],
+                "online": False,
+                "startup_started_at": schedule["window_start"].isoformat(),
+            }
+        runtime["schedule_timezone"] = schedule["timezone"]
+        runtime["startup_grace_period_seconds"] = schedule["grace_seconds"]
+        self.service_availability[service_id] = runtime
+        if runtime.get("online") is True:
+            return {"status": "online", "suppress_incidents": False, "schedule": schedule}
+        startup_expired = (
+            schedule["now"]
+            >= schedule["window_start"] + timedelta(seconds=schedule["grace_seconds"])
+        )
+        return {
+            "status": "fault" if startup_expired else "starting",
+            "suppress_incidents": not startup_expired,
+            "startup_expired": startup_expired,
+            "schedule": schedule,
+        }
+
+    @staticmethod
+    def _scheduled_offline_probe_unhealthy(result: Mapping[str, Any]) -> bool:
+        """Return whether a base probe explicitly confirms service shutdown."""
+        observation = result.get("observation")
+        if not isinstance(observation, Mapping):
+            return False
+        signals = set(result.get("signals", []))
+        if signals.intersection(HARD_SIGNALS | {"readiness_failed", "container_not_running"}):
+            return True
+        probe_results = observation.get("probe_results")
+        if not isinstance(probe_results, Mapping):
+            return False
+        for name, detail in probe_results.items():
+            if name == "business_probe" or not isinstance(detail, Mapping):
+                continue
+            if detail.get("outcome") == "failed" and detail.get("kind") not in PERSISTENT_UNKNOWN_KINDS:
+                return True
+        return False
+
+    def _availability_result(
+        self, service: Mapping[str, Any], status: str
+    ) -> dict[str, Any]:
+        service_id = str(service.get("service_id") or service.get("container") or "unknown")
+        host = _host(service)
+        deployment_mode = _deployment_mode(service)
+        return {
+            "service_id": service_id,
+            "availability_status": status,
+            "signals": [],
+            "inconclusive_probes": [],
+            "observation": {
+                "service_id": service_id,
+                "host": host,
+                "deployment_mode": deployment_mode,
+                "container": str(service.get("container") or ""),
+                "availability_status": status,
+                "scheduled_offline": status == "scheduled_offline",
+                "ssh_reachable": None,
+                "container_status": (
+                    "not_applicable"
+                    if deployment_mode == BARE_METAL_DEPLOYMENT_MODE
+                    else "not_probed"
+                ),
+                "process_present": None,
+                "readiness_ok": None,
+                "npu_healthy": None,
+                "log_error": None,
+                "business_ok": None,
+                "probe_results": {},
+            },
+        }
 
     def write_state(self, status: str, **extra: Any) -> None:
         self.current_status = status
@@ -944,6 +1158,7 @@ class Monitor:
                 {
                     "service_id": service_id,
                     "config": _dashboard_service_config(service),
+                    "availability_status": result.get("availability_status"),
                     "signals": list(result.get("signals", [])),
                     "previous_signals": previous_signals,
                     "inconclusive_probes": list(
@@ -1154,6 +1369,8 @@ class Monitor:
         self,
         service: Mapping[str, Any],
         result: Mapping[str, Any] | None,
+        *,
+        ignore_business_failures: bool = False,
     ) -> bool:
         """Return whether non-business probes prove the service is healthy."""
         if not isinstance(result, Mapping):
@@ -1197,6 +1414,8 @@ class Monitor:
         # confirmed business failure remains a blocker for recovery.
         for signal in result.get("signals", []):
             if signal == "business_failed":
+                if ignore_business_failures:
+                    continue
                 return False
             if signal != PROBE_EXECUTION_ERROR:
                 return False
@@ -1388,6 +1607,7 @@ class Monitor:
         trigger: Mapping[str, Any] | None,
         *,
         include_business_probe: bool = True,
+        suppress_incidents: bool = False,
     ) -> dict[str, Any]:
         observation, evidence = _service_probe(
             self.executor,
@@ -1410,7 +1630,7 @@ class Monitor:
             if preserve_business
             else None,
         )
-        if signals:
+        if signals and not suppress_incidents:
             self._record_incident(
                 service, observation, evidence, trigger, signals, confirmation_count, first_failed_at
             )
@@ -1420,7 +1640,7 @@ class Monitor:
             periodic=trigger is None,
             preserve_missing={"business_probe"} if preserve_business else None,
         )
-        if PROBE_EXECUTION_ERROR in observed_signals or unknown_probes:
+        if (PROBE_EXECUTION_ERROR in observed_signals or unknown_probes) and not suppress_incidents:
             for name in unknown_probes:
                 evidence.append(
                     f"{name}: inconclusive for at least {UNKNOWN_PROBE_CONFIRMATIONS} "
@@ -1445,6 +1665,7 @@ class Monitor:
                 for name, detail in observation.get("probe_results", {}).items()
                 if detail.get("outcome") == "unknown"
             ),
+            "availability_status": "starting" if suppress_incidents else "online",
             # Keep the latest structured probe facts in monitor-state.json so
             # read-only observers can render the current service state without
             # reading command output or reconstructing a probe round.
@@ -1566,11 +1787,67 @@ class Monitor:
                 if self.stop_event.is_set():
                     round_status = "interrupted"
                     break
-                result = self.probe(
-                    service,
-                    None,
-                    include_business_probe=include_business_probe,
-                )
+                availability = self._availability_for_service(service)
+                if availability["status"] == "scheduled_offline":
+                    result = self._availability_result(service, "scheduled_offline")
+                else:
+                    result = self.probe(
+                        service,
+                        None,
+                        include_business_probe=include_business_probe,
+                        suppress_incidents=bool(availability["suppress_incidents"]),
+                    )
+                    if availability.get("scheduled_offline_pending"):
+                        service_id = str(
+                            service.get("service_id") or service.get("container") or "unknown"
+                        )
+                        runtime = self.service_availability.setdefault(service_id, {})
+                        if self._scheduled_offline_probe_unhealthy(result):
+                            runtime["availability_status"] = "scheduled_offline"
+                            runtime["online"] = False
+                            runtime["offline_confirmed_at"] = utc_now()
+                            result = self._availability_result(service, "scheduled_offline")
+                        else:
+                            runtime["availability_status"] = SCHEDULED_OFFLINE_PENDING
+                            result["availability_status"] = "online"
+                            result["signals"] = []
+                            result["inconclusive_probes"] = []
+                    if (
+                        availability.get("schedule") is not None
+                        and not availability.get("scheduled_offline_pending")
+                    ):
+                        healthy = self._base_probes_healthy(
+                            service,
+                            result,
+                            ignore_business_failures=True,
+                        )
+                        service_id = str(
+                            service.get("service_id") or service.get("container") or "unknown"
+                        )
+                        runtime = self.service_availability.setdefault(service_id, {})
+                        if healthy:
+                            runtime["online"] = True
+                            runtime["online_at"] = utc_now()
+                            result["availability_status"] = "online"
+                        elif availability.get("startup_expired"):
+                            result["availability_status"] = "fault"
+                            result["signals"] = sorted(
+                                set(result.get("signals", [])) | {STARTUP_TIMEOUT}
+                            )
+                            self._record_incident(
+                                service,
+                                result.get("observation", {}),
+                                [
+                                    "service did not become healthy within startup grace period "
+                                    f"({availability['schedule']['grace_seconds']} seconds)"
+                                ],
+                                None,
+                                result["signals"],
+                                1,
+                                None,
+                            )
+                        else:
+                            result["availability_status"] = "starting"
                 completed_services += 1
                 service_results.append(result)
                 if result["signals"] or result["inconclusive_probes"]:
@@ -1595,6 +1872,7 @@ class Monitor:
             if track_state:
                 extra: dict[str, Any] = {
                     "heartbeat_count": self.heartbeat_count,
+                    "service_availability": self.service_availability,
                     "probe_round": {
                         "sequence": sequence,
                         "status": round_status,

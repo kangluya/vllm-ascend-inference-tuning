@@ -108,6 +108,53 @@ class SSHPullCollectorTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_pull_records_confirmed_scheduled_offline_transition_once(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+            first = self._snapshot()
+            first["sequence"] = 7
+            first["services"][0]["availability_status"] = "online"
+            second = json.loads(json.dumps(first))
+            second["sequence"] = 8
+            second["observed_at"] = datetime.now(timezone.utc).isoformat()
+            second["services"][0]["availability_status"] = "scheduled_offline"
+            third = json.loads(json.dumps(second))
+            third["sequence"] = 9
+            third["services"][0]["availability_status"] = "starting"
+            fourth = json.loads(json.dumps(third))
+            fourth["sequence"] = 10
+            fourth["services"][0]["availability_status"] = "online"
+            responses = [
+                json.dumps(first),
+                json.dumps(second),
+                json.dumps(third),
+                json.dumps(fourth),
+                json.dumps(fourth),
+            ]
+
+            def runner(command, _timeout):
+                return subprocess.CompletedProcess(command, 0, responses.pop(0), "")
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (1, 1))
+                events = store.availability_events()
+                self.assertEqual(
+                    [event["event_type"] for event in events],
+                    ["service_offline", "service_online"],
+                )
+                self.assertEqual(events[0]["status"], "scheduled_offline")
+                self.assertEqual(events[1]["status"], "online")
+                self.assertEqual(events[0]["service_id"], "decode-0")
+            finally:
+                store.close()
+
     def test_pull_preserves_agent_waiting_status_from_remote_incident_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

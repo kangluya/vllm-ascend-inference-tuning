@@ -19,7 +19,7 @@ description: 为已验收的部署的模型服务初始化故障监控，持续�
 
 1. 确认部署已经通过验收，或完成已有部署的实机核对和接入验收；
 2. 生成独立的 `monitor-manifest.json`，为每个可独立恢复的模型服务分配 `deployment_key`；
-3. 按清单配置 deployment_mode、进程、容器或裸机进程、NPU、readiness、日志和业务探针；
+3. 按清单配置 deployment_mode、进程、容器或裸机进程、NPU、readiness、日志和业务探针；需要定时上下线的服务再配置 `availability_schedule`，没有该字段的服务按常驻在线服务监控；
 4. 登记 Pi Fault Events 路由并确认 `/health` 返回当前 deployment key；看板使用 SSH Pull 时不登记 Collector 地址；
 5. 复制并启动 systemd 监控单元，确认 `monitor-state.json` 和心跳正常；
 6. 收到事件后读取 incident、部署报告和命令记录，重新复核现场，并按本 Skill 的历史复盘要求检查以前的相似事件；

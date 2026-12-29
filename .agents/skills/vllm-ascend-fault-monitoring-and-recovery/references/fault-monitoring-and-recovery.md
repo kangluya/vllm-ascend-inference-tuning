@@ -238,6 +238,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - services：本次部署中需要持续观察的服务；
 - service_id：服务实例的稳定标识，例如 `router-0`、`prefill-0` 或 `model-0`；
 - role：服务身份，由 Agent 根据部署事实填写，例如 `master`、`worker`、`prefill`、`decode`、`proxy` 或 `mooncake`；`role` 描述服务功能，不表示宿主机名称、容器名、部署形态或恢复组；
+- `availability_schedule`：可选的服务运行时段。包含 `timezone`、`windows` 和可选的 `startup_grace_period_seconds`；例如 `Asia/Shanghai`、`08:00`–`22:00` 和 `3600` 秒。没有该字段的服务按常驻在线服务处理；到达下线时间后先继续执行探针，只有基础探针明确确认服务不健康才切换为“下线”并生成一次 `service_offline` 可用性事件；服务仍健康时保持在线显示。计划启动后在观察期内抑制故障上报，探针恢复健康后立即恢复正常，观察期结束仍未健康时才创建异常事件。SSH Pull 会在服务重新通过基础探针后生成一次 `service_online` 事件；通知程序需要读取 `collector.db` 的 `availability_events` 表来发送这两类状态变更消息，故障和 Agent 消息仍读取 `incident_events`；
 - host：服务所在目标宿主机的 SSH 目标；
 - container：`deployment_mode=container` 时的精确容器名；`deployment_mode=bare_metal` 时省略；
 - recovery_group：最小恢复单元的稳定标识；同一 rank 组或角色组应使用相同值；单服务使用自身 service_id；
