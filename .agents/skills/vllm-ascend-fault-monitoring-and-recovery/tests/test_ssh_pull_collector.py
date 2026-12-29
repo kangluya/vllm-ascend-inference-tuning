@@ -143,6 +143,78 @@ class SSHPullCollectorTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_pull_records_agent_status_transitions_and_deduplicates_repeats(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+            first = self._snapshot()
+            first["incidents"] = [
+                {
+                    "incident_id": "incident-agent-timeline",
+                    "deployment_key": "deployment-1",
+                    "service": "router-0",
+                    "node": "node-a",
+                    "monitor_status": "detected",
+                    "agent_status": "processing",
+                    "updated_at": "2026-12-24T09:48:00+00:00",
+                    "signals": ["readiness_failed"],
+                }
+            ]
+            second = json.loads(json.dumps(first))
+            second["sequence"] = 8
+            second["incidents"][0].update(
+                {
+                    "agent_status": "waiting_for_user",
+                    "updated_at": "2026-12-24T09:49:39+00:00",
+                    "diagnosis": {
+                        "summary": "Router 后端不可用",
+                        "root_cause_category": "backend_unavailable",
+                        "root_cause": "后端实例未通过 readiness",
+                        "evidence": ["readiness probe: HTTP 503"],
+                    },
+                    "recovery_plan": {
+                        "strategy": "inspect_backend_then_restart",
+                        "requires_user_approval": True,
+                        "steps": [{"title": "检查后端实例状态", "status": "pending"}],
+                    },
+                }
+            )
+            responses = [
+                json.dumps(first),
+                json.dumps(second),
+                json.dumps(second),
+            ]
+
+            def runner(command, _timeout):
+                return subprocess.CompletedProcess(command, 0, responses.pop(0), "")
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (1, 1))
+
+                incident = store.incident("deployment-1", "incident-agent-timeline")
+                agent_events = [
+                    event for event in incident["timeline"] if event["source"] == "pi_agent"
+                ]
+                self.assertEqual(
+                    [event["event_type"] for event in agent_events],
+                    ["agent_processing", "diagnosis_completed"],
+                )
+                diagnosis_event = agent_events[-1]
+                self.assertEqual(diagnosis_event["status"], "waiting_for_user")
+                self.assertEqual(diagnosis_event["service"], "router-0")
+                self.assertEqual(diagnosis_event["node"], "node-a")
+                self.assertEqual(diagnosis_event["signals"], ["readiness_failed"])
+                self.assertEqual(
+                    diagnosis_event["summary"],
+                    "Agent 已完成 Router 服务异常诊断，等待用户确认恢复方案",
+                )
+            finally:
+                store.close()
+
     def test_stale_ssh_detected_snapshot_does_not_regress_agent_waiting(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

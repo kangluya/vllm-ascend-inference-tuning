@@ -20,11 +20,11 @@ description: 为已验收的部署的模型服务初始化故障监控，持续�
 1. 确认部署已经通过验收，或完成已有部署的实机核对和接入验收；
 2. 生成独立的 `monitor-manifest.json`，为每个可独立恢复的模型服务分配 `deployment_key`；
 3. 按清单配置 deployment_mode、进程、容器或裸机进程、NPU、readiness、日志和业务探针；
-4. 登记 Pi Fault Events 路由并确认 `/health` 返回当前 deployment key；启用中央看板时同时登记 Collector 地址；
+4. 登记 Pi Fault Events 路由并确认 `/health` 返回当前 deployment key；看板使用 SSH Pull 时不登记 Collector 地址；
 5. 复制并启动 systemd 监控单元，确认 `monitor-state.json` 和心跳正常；
 6. 收到事件后读取 incident、部署报告和命令记录，重新复核现场，并按本 Skill 的历史复盘要求检查以前的相似事件；
 7. 选择最小安全恢复范围，执行恢复并完成 readiness、通信、模型身份和真实 completion 验收；
-8. 更新 incident 状态：通过控制宿主机上的 `vllm_fault_monitor.py --update-incident` 共享入口写入 Agent 字段。该入口会按 incident 加锁、重新读取最新文件，只更新 `agent_status`、`diagnosis`、`recovery_plan`、`recovery` 和 `validation`，并保留 Monitor 的 `monitor_status`、signals、观测和证据；成功后再严格按照 `vllm_fault_publish_incident_event` 的字段 schema 推送同一状态。服务停止时先停监控，再按逆依赖顺序停止服务。
+8. 更新 incident 状态：通过控制宿主机上的 `vllm_fault_monitor.py --update-incident` 共享入口写入 Agent 字段。该入口会按 incident 加锁、重新读取最新文件，只更新 `agent_status`、`diagnosis`、`recovery_plan`、`recovery` 和 `validation`，并保留 Monitor 的 `monitor_status`、signals、观测和证据。中央看板由 SSH Pull 在下一轮读取事件文件更新；当 Agent 状态相对上一次拉取发生变化时，Collector 同步追加一条 `pi_agent` 时间线，不再从 Agent 直接推送状态。服务停止时先停监控，再按逆依赖顺序停止服务。
 
 需要汇聚多个控制宿主机的状态时，在中央机器启动 Collector 模式：
 
@@ -39,7 +39,7 @@ python3 dashboard/dashboard_server.py --source collector --database ./dashboard-
 中央服务器每 30 秒按独立配置主动 SSH 到各控制宿主机，调用监控脚本的只读
 `--export-dashboard` 导出并写入 Collector SQLite，不使用 `root` 的 `~/.ssh/config`，也不要求
 被监控机器能够连接中央服务器。Pi 可以连接中央服务器，因此收到新 incident 后立即把故障事件
-转发给 Collector，后续诊断、恢复方案和验收状态先写入事件文件，再由 Pi 直接上报同一状态；网页每 10 秒只读取中央
+转发给 Agent，后续诊断、恢复方案和验收状态先写入事件文件，再由中央 SSH Pull 读取；网页每 10 秒只读取中央
 SQLite。SSH 失败只标记采集链路不可达并保留上次数据，不直接判定模型服务故障。
 本地离线排查可使用 `--source files --root <path>`。面板不执行探测、不执行恢复，也不采集真实
 业务吞吐、请求量或网关指标。

@@ -75,10 +75,14 @@ const OUTCOME_LABELS = {
 
 const EVENT_TYPE_LABELS = {
   incident_detected: "检测到异常",
+  agent_processing: "开始复核",
   diagnosis_completed: "完成诊断",
+  waiting_for_user: "等待用户处理",
   recovery_started: "开始恢复",
   recovery_plan: "提交恢复方案",
   recovered: "恢复验收通过",
+  recovered_degraded: "完成降级恢复",
+  agent_failed: "Agent 处理失败",
   incident_observed: "更新异常状态",
   recovered_observed: "观察到服务恢复",
 };

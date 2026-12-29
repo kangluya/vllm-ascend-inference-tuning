@@ -26,10 +26,10 @@
 存在多个能够独立停止、重建和验收的模型服务部署时，对每个模型服务部署分别执行以下步骤。每个模型服务部署使用独立的 `deployment_key`、部署目录、monitor-manifest.json 和 systemd 单元；同一模型服务部署内部必须共同恢复的 Master/Worker 或 Prefill/Decode/Proxy/Mooncake 作为服务组件继续放在同一份清单的 `services` 数组中。多个模型服务部署可以运行在同一台控制宿主机并共享监控脚本和 Pi 通知地址，但 monitor-state.json、events、deployment_report.json 和 commands.log 必须按 deployment_key 隔离。
 
 1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的 deployment_mode、节点、容器或裸机进程、recovery_group、基于实机进程身份生成的必填进程检查命令、readiness、NPU 和可选日志/业务探针命令；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
-2. 调用 Pi Extension 的 vllm_fault_register_deployment 注册 deployment_key 到当前 Pi 会话；启用中央看板时同时传入 Pi 可访问的 Collector 基础地址 `collector_endpoint`，用于快速转发新故障以及上报 Agent 诊断、恢复和验收状态。从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
+2. 调用 Pi Extension 的 `vllm_fault_register_deployment` 注册 deployment_key 到当前 Pi 会话。从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。该路由只用于唤醒 Agent，不负责看板同步。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
 3. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；监控单元只管理监控进程，不代表被监控的裸机服务必须由 systemd 管理；
 4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
-5. 监控进程通过 HTTP 向 Pi Extension 的 /v1/fault-events 上报事件。中央看板采用 SSH 拉取时，不在远程清单中配置 `dashboard_publish.endpoint`；中央 SSH Pull Collector 每 30 秒调用监控脚本的 `--export-dashboard` 只读导出，获取心跳、探针和 incident 当前状态。Pi 收到新 incident 后立即向 Collector 转发 `incident_detected`，不等待下一轮 SSH 拉取。
+5. 监控进程通过 HTTP 向 Pi Extension 的 `/v1/fault-events` 上报事件，Pi 只负责唤醒 Agent。中央 SSH Pull Collector 每 30 秒调用监控脚本的 `--export-dashboard` 只读导出，读取心跳、探针和 incident 当前状态；看板只通过这条 SSH Pull 路径更新。
 
 ### 1.4 Pi Extension 的单会话监听限制
 
@@ -47,8 +47,9 @@
 ### 1.5 中央故障监测面板
 
 面板是可选的观察入口，不改变监控进程和 Agent 的职责边界。中央服务器运行独立的 SSH Pull
-Collector，每 30 秒主动连接各控制宿主机并读取脱敏快照；Pi/Agent 通过 HTTP 立即转发新故障并
-上报诊断、恢复方案、处理进度和最终验收结果；网页每 10 秒只读取 Collector 的 SQLite 数据。
+Collector，每 30 秒主动连接各控制宿主机并读取脱敏快照；Monitor 通过 Pi 只唤醒 Agent，
+Agent 把诊断、恢复方案、处理进度和最终验收结果写入控制机事件文件；网页每 10 秒只读取
+Collector 的 SQLite 数据。
 面板和 SSH Pull Collector 都不执行探测、重启或其他恢复动作，也不采集真实业务吞吐、请求量、
 token 计量或网关指标。
 
@@ -69,9 +70,8 @@ python3 dashboard/dashboard_server.py \
   --port 8787
 ~~~
 
-Pi 登记 deployment 时的 `collector_endpoint` 填写 Pi 可访问的中央 Collector 基础地址。
-`BOOM_DASHBOARD_TOKEN` 只需要提供给中央 Collector 和 Pi 进程；被监控机器不向中央服务器发起
-面板连接，因此不需要该 Token。正式对外提供看板时，必须在 Collector 前增加 HTTPS、认证和访问
+`BOOM_DASHBOARD_TOKEN` 只需要提供给中央 Collector；被监控机器不向中央服务器发起面板连接，
+Pi 也不直接写入 Collector，因此不需要给 Pi 配置 Collector 地址。正式对外提供看板时，必须在 Collector 前增加 HTTPS、认证和访问
 控制，不得把无认证的标准库 HTTP 服务直接暴露到公网。
 
 SSH Pull Collector 对不同控制宿主机并发拉取，但同一轮内每个目标只执行一组顺序任务，不重叠启动
@@ -85,17 +85,17 @@ python3 dashboard/dashboard_server.py --source files --root /data/boom/deploymen
 python3 dashboard/dashboard_server.py --source files --manifest /path/to/monitor-manifest.json --port 8787
 ~~~
 
-Collector 提供 `POST /api/v1/monitor/snapshots` 和 `POST /api/v1/incidents/events` 写入接口；
+Collector 提供 `POST /api/v1/monitor/snapshots` 和 `POST /api/v1/incidents/events` 写入接口供兼容模式使用；
 看板使用只读查询 API。Pi/Agent 在诊断开始、诊断完成、等待用户、执行恢复、开始验收和
-最终恢复时调用 `vllm_fault_publish_incident_event`，把结构化诊断和恢复步骤同步到看板。
-Collector 暂时不可达时，Pi Extension 将事件保存在 `.pi/fault-dashboard-outbox/` 并每 10 秒重试。
+最终恢复时只通过共享入口写入控制机事件文件；SSH Pull 下一轮读取这些结构化字段并同步到看板。
+SSH Pull 暂时不可达时，中央 Collector 保留上一次成功快照，并在下一轮继续拉取；Agent 不维护看板推送队列。
 
 Agent 上报 `diagnosis` 时必须使用 `summary`、`root_cause_category`、`root_cause`、`evidence`，
 按需补充 `confidence`、`uncertainties` 和 `excluded_hypotheses`；上报 `recovery_plan` 时必须使用
 `strategy`、`requires_user_approval` 和对象数组 `steps`，每个步骤至少包含 `title` 和 `status`。
-不能用只包含 `conclusion`、`evidence_refs` 的自由对象或字符串步骤数组代替正式字段。Collector 和前端只接受 Pi 工具 schema 定义的新字段；字段不完整的事件会被拒绝。
+不能用只包含 `conclusion`、`evidence_refs` 的自由对象或字符串步骤数组代替正式字段。事件文件中的诊断和恢复字段必须符合本 Skill 的结构化字段约束；字段不完整时看板保留已有内容并提示缺失字段。
 
-监控进程每轮仍通过状态快照刷新故障的最新观测时间和探针结果；同一 incident 的服务、恢复组、受影响服务和 signals 未变化时，不重复追加 `incident_observed` 时间线。只有故障事实变化、观察到恢复，或 Agent 状态、诊断、方案和验收发生变化时才新增时间线事件。
+监控进程每轮仍通过状态快照刷新故障的最新观测时间和探针结果；同一 incident 的服务、恢复组、受影响服务和 signals 未变化时，不重复追加 `incident_observed` 时间线。SSH Pull 模式以事件文件中的最新 Agent 状态和诊断内容为准；Agent 状态相对中央库上一次拉取发生变化时，Collector 追加一条 `pi_agent` 时间线，携带状态、服务、节点、signals 以及当前诊断或恢复字段；状态没有变化时不重复追加。如果多个 Agent 中间状态发生在同一个 30 秒拉取周期内，面板仍只能记录实际拉到的最终状态。
 
 ## 2. systemd 监控单元
 

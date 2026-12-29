@@ -255,6 +255,137 @@ def _monitor_incident(value: Mapping[str, Any]) -> dict[str, Any]:
     return incident
 
 
+def _agent_status(value: Mapping[str, Any]) -> str:
+    status = str(value.get("agent_status") or "")
+    if status in AGENT_STATUSES:
+        return status
+    status = str(value.get("status") or "")
+    return status if status in AGENT_STATUSES else ""
+
+
+def _agent_service_label(incident: Mapping[str, Any]) -> str:
+    service = str(
+        incident.get("service") or incident.get("recovery_group") or "模型服务"
+    ).strip()
+    role = re.sub(r"-\d+$", "", service).replace("_", " ").strip()
+    return f"{role.capitalize() if role else service} 服务"
+
+
+def _valid_diagnosis(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    for field in ("summary", "root_cause_category", "root_cause"):
+        if not isinstance(value.get(field), str) or not value[field].strip():
+            return False
+    evidence = value.get("evidence")
+    if not isinstance(evidence, list) or any(not isinstance(item, str) for item in evidence):
+        return False
+    for field in ("uncertainties", "excluded_hypotheses"):
+        if field in value and (
+            not isinstance(value[field], list)
+            or any(not isinstance(item, str) for item in value[field])
+        ):
+            return False
+    return True
+
+
+def _valid_recovery_plan(value: Any) -> bool:
+    if not isinstance(value, Mapping):
+        return False
+    if not isinstance(value.get("strategy"), str) or not value["strategy"].strip():
+        return False
+    if not isinstance(value.get("requires_user_approval"), bool):
+        return False
+    steps = value.get("steps")
+    if not isinstance(steps, list):
+        return False
+    return all(
+        isinstance(step, Mapping)
+        and isinstance(step.get("title"), str)
+        and bool(step["title"].strip())
+        and isinstance(step.get("status"), str)
+        and bool(step["status"].strip())
+        for step in steps
+    )
+
+
+def _agent_event(
+    incident: Mapping[str, Any],
+    previous: Mapping[str, Any],
+    target_id: str,
+    observed_at: str,
+) -> dict[str, Any] | None:
+    status = _agent_status(incident)
+    if not status or status == _agent_status(previous):
+        return None
+
+    service_label = _agent_service_label(incident)
+    diagnosis = incident.get("diagnosis")
+    has_diagnosis = isinstance(diagnosis, Mapping) and bool(
+        str(diagnosis.get("summary") or "").strip()
+    )
+    if status == "processing":
+        event_type = "agent_processing"
+        summary = f"Agent 开始复核 {service_label}异常"
+    elif status == "waiting_for_user" and has_diagnosis:
+        event_type = "diagnosis_completed"
+        summary = f"Agent 已完成 {service_label}异常诊断，等待用户确认恢复方案"
+    elif status == "waiting_for_user":
+        event_type = "waiting_for_user"
+        summary = f"Agent 等待用户确认 {service_label}的恢复方案"
+    elif status == "recovered":
+        event_type = "recovered"
+        summary = f"Agent 已完成 {service_label}恢复验收"
+    elif status == "recovered_degraded":
+        event_type = "recovered_degraded"
+        summary = f"Agent 已完成 {service_label}降级恢复验收"
+    else:
+        event_type = "agent_failed"
+        summary = f"Agent 的 {service_label}恢复处理失败"
+
+    material = {
+        "deployment_key": incident.get("deployment_key"),
+        "incident_id": incident.get("incident_id"),
+        "agent_status": status,
+        "updated_at": incident.get("updated_at"),
+        "target_id": target_id,
+    }
+    event: dict[str, Any] = {
+        "schema_version": 1,
+        "event_id": "ssh-agent-"
+        + hashlib.sha256(
+            json.dumps(material, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:40],
+        "source": "pi_agent",
+        "actor_id": target_id,
+        "transport": "ssh_pull",
+        "deployment_key": incident.get("deployment_key"),
+        "incident_id": incident.get("incident_id"),
+        "event_type": event_type,
+        "occurred_at": incident.get("updated_at")
+        or incident.get("detected_at")
+        or observed_at,
+        "summary": summary,
+        "status": status,
+    }
+    for field in (
+        "service",
+        "node",
+        "recovery_group",
+        "affected_services",
+        "signals",
+        "recovery",
+        "validation",
+    ):
+        if incident.get(field) is not None:
+            event[field] = incident[field]
+    if _valid_diagnosis(incident.get("diagnosis")):
+        event["diagnosis"] = incident["diagnosis"]
+    if _valid_recovery_plan(incident.get("recovery_plan")):
+        event["recovery_plan"] = incident["recovery_plan"]
+    return event
+
+
 def _monitor_event(
     incident: Mapping[str, Any], target_id: str, observed_at: str
 ) -> dict[str, Any] | None:
@@ -373,12 +504,27 @@ class SSHPullCollector:
             for item in raw_incidents
             if isinstance(item, Mapping) and item.get("incident_id")
         ]
+        previous_incidents = {
+            str(incident.get("incident_id")): self.store.incident(
+                deployment.deployment_key, str(incident.get("incident_id"))
+            )
+            or {}
+            for incident in incidents
+        }
         snapshot["incidents"] = incidents
         snapshot["collection_transport"] = "ssh_pull"
         snapshot["collection_target_id"] = target.target_id
         self.store.ingest_snapshot(snapshot)
         observed_at = str(snapshot.get("observed_at") or "")
         for incident in incidents:
+            agent_event = _agent_event(
+                incident,
+                previous_incidents.get(str(incident.get("incident_id")), {}),
+                target.target_id,
+                observed_at,
+            )
+            if agent_event is not None:
+                self.store.ingest_event(agent_event)
             event = _monitor_event(incident, target.target_id, observed_at)
             if event is not None:
                 self.store.ingest_event(event)
