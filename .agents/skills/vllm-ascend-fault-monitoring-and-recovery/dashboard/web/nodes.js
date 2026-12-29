@@ -3,7 +3,7 @@
 const ROLE_NAMES = {router: "Router", proxy: "Proxy", prefill: "Prefill", decode: "Decode",
   master: "Master", worker: "Worker", mooncake: "Mooncake"};
 
-function roleOf(service) {
+export function roleOf(service) {
   const role = String(service.config?.role || service.service_id?.split(/[-_]/)[0] || "");
   return ROLE_NAMES[role.toLowerCase()] || service.config?.role || "其他";
 }

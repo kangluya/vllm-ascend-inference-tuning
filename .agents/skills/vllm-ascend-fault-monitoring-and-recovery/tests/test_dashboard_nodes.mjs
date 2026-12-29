@@ -1,7 +1,7 @@
 // Run from the skill directory with node --test tests/test_dashboard_nodes.mjs.
 import test from "node:test";
 import assert from "node:assert/strict";
-import { eventLink, nodeInventory } from "../dashboard/web/nodes.js";
+import { eventLink, nodeInventory, roleOf } from "../dashboard/web/nodes.js";
 
 function service(service_id, host, status = "healthy") {
   return { service_id, config: { host, role: service_id.split("-")[0] }, status };
@@ -57,4 +57,10 @@ test("keep each of 1000 hosts accessible when roles are collapsed", () => {
   const nodes = nodeInventory(services, []);
   assert.equal(nodes.length, 1000);
   assert.equal(nodes.at(-1).name, "host-999");
+});
+
+test("derive service identity groups from explicit roles or instance names", () => {
+  assert.equal(roleOf(service("router-0", "node-a")), "Router");
+  assert.equal(roleOf(service("prefill-1", "node-b")), "Prefill");
+  assert.equal(roleOf({service_id: "model-worker", config: {host: "node-c"}}), "其他");
 });

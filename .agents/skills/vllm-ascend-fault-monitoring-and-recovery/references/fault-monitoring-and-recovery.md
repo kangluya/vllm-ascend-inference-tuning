@@ -25,10 +25,10 @@
 
 存在多个能够独立停止、重建和验收的模型服务部署时，对每个模型服务部署分别执行以下步骤。每个模型服务部署使用独立的 `deployment_key`、部署目录、monitor-manifest.json 和 systemd 单元；同一模型服务部署内部必须共同恢复的 Master/Worker 或 Prefill/Decode/Proxy/Mooncake 作为服务组件继续放在同一份清单的 `services` 数组中。多个模型服务部署可以运行在同一台控制宿主机并共享监控脚本和 Pi 通知地址，但 monitor-state.json、events、deployment_report.json 和 commands.log 必须按 deployment_key 隔离。
 
-1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的 deployment_mode、节点、容器或裸机进程、recovery_group、基于实机进程身份生成的必填进程检查命令、readiness、NPU 和可选日志/业务探针命令；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
+1. 生成 monitor-manifest.json，包含 deployment_key、control_host、监控进程可送达的 agent_notify endpoint（字段规则见第 3.2 节）、探测周期，以及每个服务的 `service_id`、稳定 `role`、deployment_mode、节点、容器或裸机进程、recovery_group、基于实机进程身份生成的必填进程检查命令、readiness、NPU 和可选日志/业务探针命令；Agent 必须根据部署命令、容器名、进程参数和实机职责填写 `role`，不能只依赖 service_id 前缀猜测；单节点模型服务使用 `inference`，KV 组件使用 `kv-master` 或 `kv-worker`，无法确认时使用 `generic` 并提示用户确认；端口、设备、挂载、环境变量和完整部署命令继续记录在 deployment_report.json 与 commands.log；monitor-manifest.json 的字段契约见本文件第 3 章；
 2. 调用 Pi Extension 的 `vllm_fault_register_deployment` 注册 deployment_key 到当前 Pi 会话。从控制宿主机直接请求 agent_notify 端点的健康检查接口确认路由已生效，`deployment_keys` 已包含本 deployment_key 才算确认成功。该路由只用于唤醒 Agent，不负责看板同步。默认使用控制宿主机到 Pi 所在机器的 HTTP 直连；只有直连不可达时才使用 Pi 主动建立的 SSH 反向隧道作为备用；确认失败时停止流程，不得启动监控单元；
 3. 将 Skill 中的 `scripts/vllm_fault_monitor.py` 通过 SSH 复制到控制宿主机的共享路径 `/data/boom/deployment/vllm_fault_monitor.py`，并设置为可执行；只有路由确认成功且脚本复制完成后，才能注册并启动本次部署的 systemd 监控单元；监控单元只管理监控进程，不代表被监控的裸机服务必须由 systemd 管理；
-4. 监控进程启动后自行将 PID、PGID、启动时间、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
+4. 监控进程启动后自行将 PID、PGID、监控开始时间 `monitor_started_at`、命令摘要、deployment_key、清单路径和巡检心跳写入 monitor-state.json；每轮全量巡检开始和结束时各原子更新一次，Agent 只读取并校验这些字段；
 5. 监控进程通过 HTTP 向 Pi Extension 的 `/v1/fault-events` 上报事件，Pi 只负责唤醒 Agent。中央 SSH Pull Collector 每 30 秒调用监控脚本的 `--export-dashboard` 只读导出，读取心跳、探针和 incident 当前状态；看板只通过这条 SSH Pull 路径更新。
 
 ### 1.4 Pi Extension 的单会话监听限制
@@ -239,9 +239,10 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - `probe_interval_seconds` 控制基础全量巡检周期；
 - `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行部署形态对应的状态检查、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
 - `monitor-state.json` 的 `probe_round.service_results` 保存最近一轮各服务的结构化探针结果，包括 observation、probe_results、outcome、kind 和 returncode，不保存命令输出；旧状态文件没有该字段时，面板会显示“等待下一轮巡检”并继续兼容读取 `problem_services`；
+- `monitor-state.json.monitor_started_at` 保存本次监控进程首次启动时间。中央面板的近 24 小时状态格子会将该时间之前的小时标为“未监控”，不会把部署接入前的时间伪装成健康记录；旧状态文件没有该字段时不推断历史监控时间；
 - services：本次部署中需要持续观察的服务；
-- service_id：服务稳定标识；
-- role：服务角色，例如 master、worker、prefill、decode、proxy 或 mooncake；
+- service_id：服务实例的稳定标识，例如 `router-0`、`prefill-0` 或 `model-0`；
+- role：服务身份，必须使用小写短横线格式，并由 Agent 根据部署事实填写。常见值包括 `router`、`prefill`、`decode`、`proxy`、`kv-master`、`kv-worker`、`embedding`、`reranker` 和单节点模型的 `inference`；没有可区分的组件职责时使用 `generic`。`role` 描述服务功能，不表示宿主机名称、容器名、部署形态或恢复组。新生成的清单必须填写该字段；读取缺少 `role` 的旧清单时可以兼容推断，但 Agent 应在重新生成清单时补齐；
 - host：服务所在目标宿主机的 SSH 目标；
 - container：`deployment_mode=container` 时的精确容器名；`deployment_mode=bare_metal` 时省略；
 - recovery_group：最小恢复单元的稳定标识；同一 rank 组或角色组应使用相同值；单服务使用自身 service_id；

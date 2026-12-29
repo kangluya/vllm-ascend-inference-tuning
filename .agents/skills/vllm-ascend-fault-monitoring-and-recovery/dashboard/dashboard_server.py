@@ -620,6 +620,7 @@ class DashboardRepository:
             or state.get("last_probe_completed_at")
             or state.get("updated_at")
         )
+        monitor_started_at = state.get("monitor_started_at")
         probe_round = _as_dict(state.get("probe_round"))
         return {
             "deployment_key": _text(
@@ -630,6 +631,7 @@ class DashboardRepository:
             "status": status,
             "status_label": _status_label(status),
             "monitor_status": _text(state.get("status"), "no_data"),
+            "monitor_started_at": monitor_started_at,
             "monitor_updated_at": monitor_observed_at,
             "heartbeat_age_seconds": _age_seconds(monitor_observed_at),
             "monitor_stale": monitor_stale,
@@ -902,6 +904,7 @@ class CollectorDashboardRepository:
             "status_label": _status_label(status),
             "agent_status": pending_agent_statuses[0] if pending_agent_statuses else "idle",
             "monitor_status": _text(monitor.get("status"), "no_data"),
+            "monitor_started_at": monitor.get("monitor_started_at"),
             "monitor_updated_at": _monitor_observed_at(snapshot),
             "heartbeat_age_seconds": _age_seconds(_monitor_observed_at(snapshot)),
             "monitor_stale": monitor_stale,

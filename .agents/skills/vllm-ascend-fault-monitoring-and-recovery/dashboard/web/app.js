@@ -1,4 +1,4 @@
-import { eventLink, nodeInventory } from "./nodes.js";
+import { eventLink, nodeInventory, roleOf } from "./nodes.js";
 
 const $ = (selector) => document.querySelector(selector);
 const PAGE_SIZE = 5;
@@ -433,11 +433,13 @@ function renderFaultProgress() {
 }
 
 // The monitor persists incidents, not a time series of successful heartbeats.
-// Each cell indicates overlap with an incident during that hour.
+// Each cell indicates overlap with an incident during that hour. Cells before
+// the monitor started are explicitly marked as not monitored.
 function activity(deployment) {
   const hour = 3600000;
   const now = Date.parse(state.data.generated_at);
   const bins = Array(24).fill(0);
+  const monitorStartedAt = Date.parse(deployment.monitor_started_at || "");
   for (const item of deployment.incidents || []) {
     const start = Date.parse(item.detected_at);
     const end = incidentIsResolved(item) ? Date.parse(item.recovered_at || item.updated_at) : now;
@@ -449,9 +451,15 @@ function activity(deployment) {
     }
   }
   if (deployment.monitor_stale || deployment.status === "unknown") bins[23] ||= 1;
-  if (deployment.status === "no_data" && !bins.some(Boolean)) return "—";
+  if (Number.isFinite(monitorStartedAt)) {
+    for (let i = 0; i < bins.length; i++) {
+      const to = now - (23 - i) * hour;
+      if (to <= monitorStartedAt) bins[i] = 3;
+    }
+  }
+  if (deployment.status === "no_data" && !bins.some(Boolean) && !Number.isFinite(monitorStartedAt)) return "—";
   return `<div class="activity">${bins.map((value, i) => {
-    const label = ["无事件记录", "待确认", "异常"][value];
+    const label = ["无事件记录", "待确认", "异常", "未监控"][value];
     const from = clockAt(new Date(now - (24 - i) * hour));
     const to = clockAt(new Date(now - (23 - i) * hour));
     return `<i class="bin-${value}" title="${from}–${to} · ${label}"></i>`;
@@ -784,10 +792,23 @@ function renderMatrix(nodes) {
   const total = Object.values(counts).reduce((sum, count) => sum + count, 0);
   $("#node-summary").innerHTML = `<div class="matrix-title">节点概览 <span class="note">共 ${total} 个服务实例${missing ? ` · ${missing} 项未定位` : ""}</span></div>
     <div class="node-legend">${legend}</div>`;
+  const groups = new Map();
+  for (const node of nodes) {
+    for (const service of node.services) {
+      const role = roleOf(service);
+      if (!groups.has(role)) groups.set(role, []);
+      groups.get(role).push({node, service});
+    }
+  }
+  const roleOrder = new Map(["Router", "Prefill", "Decode", "Proxy", "Master", "Worker", "Mooncake", "其他"].map((role, index) => [role, index]));
+  const grouped = [...groups.entries()].sort((a, b) =>
+    (roleOrder.get(a[0]) ?? 99) - (roleOrder.get(b[0]) ?? 99) || a[0].localeCompare(b[0]));
   const matrix = $("#node-matrix");
   const scroll = matrix.scrollTop;
-  matrix.innerHTML = nodes.map((node) => {
-    const blocks = node.services.map((service) => {
+  matrix.innerHTML = grouped.map(([role, entries]) => {
+    const blocks = entries.sort((a, b) =>
+      a.service.service_id.localeCompare(b.service.service_id) || a.node.name.localeCompare(b.node.name)
+    ).map(({node, service}) => {
       const status = NODE_STATES[service.status] ? service.status : "unknown";
       const hint = escapeHtml([node.name, service.service_id, NODE_STATES[status],
         ...(service.signals || []).map((signal) => SIGNAL_TYPES[signal] || signal),
@@ -798,8 +819,8 @@ function renderMatrix(nodes) {
         aria-pressed="${state.nodeId === node.id && state.selectedService === service.service_id}"></button>`;
     }).join("");
     return `<div class="matrix-node-row">
-      <span class="matrix-node-name" title="${escapeHtml(node.name)}">${escapeHtml(node.name)}</span>
-      <div class="instance-blocks" role="group" aria-label="${escapeHtml(node.name)} 的服务实例">${blocks || '<span class="note">暂无实例数据</span>'}</div>
+      <span class="matrix-node-name" title="按服务身份分组">${escapeHtml(role)}</span>
+      <div class="instance-blocks" role="group" aria-label="${escapeHtml(role)} 服务实例">${blocks || '<span class="note">暂无实例数据</span>'}</div>
     </div>`;
   }).join("");
   matrix.scrollTop = scroll;

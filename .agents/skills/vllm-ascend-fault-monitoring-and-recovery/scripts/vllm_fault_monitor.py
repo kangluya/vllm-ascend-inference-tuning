@@ -1069,10 +1069,14 @@ class Monitor:
 
     def write_state(self, status: str, **extra: Any) -> None:
         self.current_status = status
+        monitor_started_at = self.state.get("monitor_started_at")
+        if not isinstance(monitor_started_at, str) or not monitor_started_at.strip():
+            monitor_started_at = utc_now()
         self.state.update(
             {
                 "schema_version": 1,
                 "status": status,
+                "monitor_started_at": monitor_started_at,
                 "monitor_pid": os.getpid(),
                 "monitor_pgid": os.getpgrp(),
                 "process_start_time": process_start_time(os.getpid()),
@@ -1173,6 +1177,7 @@ class Monitor:
             ),
             "monitor": {
                 "status": self.state.get("status"),
+                "monitor_started_at": self.state.get("monitor_started_at"),
                 "heartbeat_count": self.state.get("heartbeat_count"),
                 "updated_at": self.state.get("updated_at"),
                 "last_probe_completed_at": self.state.get(

@@ -53,6 +53,7 @@ class DashboardRepositoryTests(unittest.TestCase):
                 deployment / "monitor-state.json",
                 {
                     "status": "running",
+                    "monitor_started_at": "2026-12-17T00:00:00+00:00",
                     "updated_at": datetime.now(timezone.utc).isoformat(),
                     "heartbeat_count": 4,
                     "probe_round": {
@@ -129,6 +130,10 @@ class DashboardRepositoryTests(unittest.TestCase):
             self.assertFalse(data["business_traffic_metrics"])
             self.assertFalse(data["gateway_metrics"])
             deployment_data = data["deployments"][0]
+            self.assertEqual(
+                deployment_data["monitor_started_at"],
+                "2026-12-17T00:00:00+00:00",
+            )
             self.assertEqual(len(deployment_data["active_incidents"]), 1)
             recovered = next(
                 item
