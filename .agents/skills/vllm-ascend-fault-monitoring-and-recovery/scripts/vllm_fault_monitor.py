@@ -8,7 +8,6 @@ facts and emits incident files; recovery decisions remain in the Pi Skill.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
 import logging
 import os
@@ -828,192 +827,6 @@ def _dashboard_incident(incident: Mapping[str, Any]) -> dict[str, Any]:
     return {key: incident[key] for key in keys if incident.get(key) is not None}
 
 
-class DashboardPublisher:
-    """Persist and asynchronously deliver dashboard snapshots and events."""
-
-    def __init__(
-        self,
-        manifest: Mapping[str, Any],
-        root: Path,
-        stop_event: threading.Event,
-    ) -> None:
-        config = manifest.get("dashboard_publish", {})
-        self.config = dict(config) if isinstance(config, Mapping) else {}
-        self.base_endpoint = str(self.config.get("endpoint") or "").rstrip("/")
-        self.enabled = bool(self.base_endpoint)
-        control_host = manifest.get("control_host")
-        if isinstance(control_host, Mapping):
-            default_monitor_id = (
-                control_host.get("name")
-                or control_host.get("host")
-                or control_host.get("ssh_target")
-            )
-        else:
-            default_monitor_id = control_host
-        self.monitor_id = str(
-            self.config.get("monitor_id")
-            or default_monitor_id
-            or manifest.get("deployment_key")
-            or "fault-monitor"
-        )
-        self.root = root
-        self.stop_event = stop_event
-        self.outbox = root / "dashboard-outbox"
-        self.wake_event = threading.Event()
-        self.timeout_seconds = float(self.config.get("timeout_seconds", 5))
-        token_env = str(self.config.get("token_env") or "BOOM_DASHBOARD_TOKEN")
-        self.token = os.environ.get(token_env)
-        self.thread = threading.Thread(
-            target=self._run,
-            name="dashboard-publisher",
-            daemon=True,
-        )
-
-    def start(self) -> None:
-        if self.enabled:
-            self.outbox.mkdir(parents=True, exist_ok=True)
-            self.thread.start()
-
-    def join(self, timeout: float = 5) -> None:
-        if self.enabled and self.thread.is_alive():
-            self.wake_event.set()
-            self.thread.join(timeout=timeout)
-
-    def _write_envelope(
-        self, filename: str, kind: str, payload: Mapping[str, Any]
-    ) -> None:
-        if not self.enabled:
-            return
-        atomic_write_json(
-            self.outbox / filename,
-            {
-                "kind": kind,
-                "payload": dict(payload),
-                "queued_at": utc_now(),
-            },
-        )
-        self.wake_event.set()
-
-    def enqueue_snapshot(self, payload: Mapping[str, Any]) -> None:
-        self._write_envelope("snapshot-latest.json", "snapshot", payload)
-
-    def enqueue_incident(self, incident: Mapping[str, Any]) -> None:
-        incident_id = str(incident.get("incident_id") or "unknown")
-        occurred_at = str(
-            incident.get("updated_at") or incident.get("detected_at") or utc_now()
-        )
-        status = str(incident.get("status") or "detected")
-        published_status = (
-            status if status in {"detected", "recovered_observed"} else None
-        )
-        event_type = (
-            "recovered_observed"
-            if status == "recovered_observed"
-            else "incident_observed"
-        )
-        # updated_at changes on every repeated observation. Keep it out of the
-        # identity so an unchanged fault does not create an endless timeline.
-        digest = hashlib.sha256(
-            json.dumps(
-                {
-                    "incident_id": incident_id,
-                    "event_type": event_type,
-                    "service": incident.get("service"),
-                    "node": incident.get("node"),
-                    "recovery_group": incident.get("recovery_group"),
-                    "affected_services": sorted(
-                        str(item)
-                        for item in incident.get("affected_services", [])
-                    ),
-                    "signals": sorted(
-                        str(item) for item in incident.get("signals", [])
-                    ),
-                    "auto_recovery": incident.get("auto_recovery"),
-                },
-                ensure_ascii=False,
-                sort_keys=True,
-            ).encode("utf-8")
-        ).hexdigest()[:16]
-        event = {
-            "schema_version": 1,
-            "event_id": f"{incident_id}-{digest}",
-            "source": "monitor",
-            "actor_id": self.monitor_id,
-            "deployment_key": incident.get("deployment_key"),
-            "incident_id": incident_id,
-            "event_type": event_type,
-            "status": published_status,
-            "occurred_at": occurred_at,
-            "service": incident.get("service"),
-            "node": incident.get("node"),
-            "recovery_group": incident.get("recovery_group"),
-            "affected_services": incident.get("affected_services", []),
-            "signals": incident.get("signals", []),
-            "summary": (
-                "监控进程观察到服务恢复"
-                if status == "recovered_observed"
-                else "监控进程更新故障事件"
-            ),
-            "auto_recovery": incident.get("auto_recovery"),
-        }
-        self._write_envelope(
-            f"incident-{incident_id}-{digest}.json", "event", event
-        )
-
-    def _send(self, kind: str, payload: Mapping[str, Any]) -> bool:
-        path = (
-            "/api/v1/monitor/snapshots"
-            if kind == "snapshot"
-            else "/api/v1/incidents/events"
-        )
-        headers = {"Content-Type": "application/json"}
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        request = urllib.request.Request(
-            self.base_endpoint + path,
-            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
-            headers=headers,
-            method="POST",
-        )
-        try:
-            with urllib.request.urlopen(
-                request, timeout=self.timeout_seconds
-            ) as response:
-                return 200 <= response.status < 300
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            LOGGER.warning("dashboard publish failed: %s", exc)
-            return False
-
-    def _run(self) -> None:
-        retry_delay = 1.0
-        while not self.stop_event.is_set():
-            paths = sorted(self.outbox.glob("*.json"))
-            if not paths:
-                self.wake_event.wait(1)
-                self.wake_event.clear()
-                continue
-            delivered_any = False
-            for path in paths:
-                envelope = read_json(path, {})
-                if not isinstance(envelope, dict):
-                    path.unlink(missing_ok=True)
-                    continue
-                kind = str(envelope.get("kind") or "")
-                payload = envelope.get("payload")
-                if kind not in {"snapshot", "event"} or not isinstance(
-                    payload, Mapping
-                ):
-                    path.unlink(missing_ok=True)
-                    continue
-                if self._send(kind, payload):
-                    path.unlink(missing_ok=True)
-                    delivered_any = True
-                elif self.stop_event.wait(retry_delay):
-                    return
-            retry_delay = 1.0 if delivered_any else min(retry_delay * 2, 30.0)
-
-
-
 class Monitor:
     def __init__(
         self,
@@ -1047,9 +860,6 @@ class Monitor:
             int(self.manifest.get("probe_timeout_seconds", 20))
         )
         self.stop_event = threading.Event()
-        self.dashboard_publisher = DashboardPublisher(
-            self.manifest, self.root, self.stop_event
-        )
         self.report_queue: queue.Queue[Path] = queue.Queue()
         self.soft_failure_counts: dict[tuple[str, str], int] = {}
         self.soft_failure_first_seen: dict[tuple[str, str], str] = {}
@@ -1520,7 +1330,6 @@ class Monitor:
                         del evidence[:-MAX_INCIDENT_EVIDENCE]
                 incident["updated_at"] = observed_at
                 atomic_write_json(path, incident)
-            self.dashboard_publisher.enqueue_incident(incident)
             LOGGER.info(
                 "incident automatically marked recovered_observed: %s",
                 incident.get("incident_id", path.stem),
@@ -1669,9 +1478,6 @@ class Monitor:
                         suppressed_by=dependency_incident[1],
                     )
                     if outcome in {APPEND_APPENDED, APPEND_LOCKED}:
-                        updated = read_json(dependency_incident[0], {})
-                        if isinstance(updated, Mapping):
-                            self.dashboard_publisher.enqueue_incident(updated)
                         return
                     continue
             existing = _find_open_incident(
@@ -1691,9 +1497,6 @@ class Monitor:
                 first_failed_at,
             )
             if outcome in {APPEND_APPENDED, APPEND_LOCKED}:
-                updated = read_json(existing, {})
-                if isinstance(updated, Mapping):
-                    self.dashboard_publisher.enqueue_incident(updated)
                 return
         incident = build_incident(
             self.manifest,
@@ -1707,7 +1510,6 @@ class Monitor:
         )
         path = _incident_path(self.events_dir, incident["incident_id"])
         atomic_write_json(path, incident)
-        self.dashboard_publisher.enqueue_incident(incident)
         self.report_queue.put(path)
         LOGGER.warning("incident detected: %s %s", service_id, signals)
 
@@ -1810,10 +1612,6 @@ class Monitor:
                     extra["last_probe_completed_at"] = completed_at
                     extra["last_completed_probe_round"] = dict(extra["probe_round"])
                 self.write_state(self.current_status, **extra)
-                if completed_at is not None:
-                    self.dashboard_publisher.enqueue_snapshot(
-                        self.dashboard_snapshot()
-                    )
 
     def _report_loop(self) -> None:
         notify = self.manifest.get("agent_notify", {})
@@ -1889,7 +1687,6 @@ class Monitor:
     def run(self) -> int:
         self.write_state("starting")
         self.events_dir.mkdir(parents=True, exist_ok=True)
-        self.dashboard_publisher.start()
         self.reporter.start()
         self.queue_pending_incidents()
         self.probe_all()
@@ -1907,7 +1704,6 @@ class Monitor:
         finally:
             self.stop_event.set()
             self.reporter.join(timeout=5)
-            self.dashboard_publisher.join(timeout=5)
             self.write_state("stopped")
         return 0
 

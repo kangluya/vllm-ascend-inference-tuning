@@ -1,11 +1,8 @@
 // A host may run several components. Keep unidentified services separate without
 // counting them as physical hosts or merging unrelated incidents by role.
-const ROLE_NAMES = {router: "Router", proxy: "Proxy", prefill: "Prefill", decode: "Decode",
-  master: "Master", worker: "Worker", mooncake: "Mooncake"};
-
 export function roleOf(service) {
-  const role = String(service.config?.role || service.service_id?.split(/[-_]/)[0] || "");
-  return ROLE_NAMES[role.toLowerCase()] || service.config?.role || "其他";
+  const role = service?.config?.role;
+  return typeof role === "string" && role.trim() ? role.trim() : "未声明角色";
 }
 
 function nodeStatus(node) {
@@ -60,7 +57,7 @@ export function nodeInventory(services, active) {
   const nodes = [...hosts.values()];
   for (const node of nodes) {
     const roles = [...new Set(node.services.map(roleOf))];
-    node.role = !node.host ? "未定位" : roles.length > 1 ? "多角色" : roles[0] || "其他";
+    node.role = !node.host ? "未定位" : roles.length > 1 ? "多角色" : roles[0] || "未声明角色";
     node.status = nodeStatus(node);
     node.search = [node.name, node.role, ...roles, ...node.services.map((s) => s.service_id),
       ...node.incidents.map((i) => i.incident_id)].join(" ").toLowerCase();

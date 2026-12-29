@@ -58,7 +58,6 @@ token 计量或网关指标。
 中保存密码或私钥内容。示例见 `dashboard/ssh-pull-config.example.json`。启动顺序：
 
 ~~~bash
-export BOOM_DASHBOARD_TOKEN='<shared-ingest-token>'
 python3 dashboard/ssh_pull_collector.py \
   --config /etc/boom-dashboard/ssh-pull-config.json \
   --database ./dashboard-data/collector.db
@@ -70,8 +69,8 @@ python3 dashboard/dashboard_server.py \
   --port 8787
 ~~~
 
-`BOOM_DASHBOARD_TOKEN` 只需要提供给中央 Collector；被监控机器不向中央服务器发起面板连接，
-Pi 也不直接写入 Collector，因此不需要给 Pi 配置 Collector 地址。正式对外提供看板时，必须在 Collector 前增加 HTTPS、认证和访问
+中央 SSH Pull 模式不需要被监控机器或 Pi 配置 Collector Token；被监控机器不向中央服务器发起面板连接，
+Pi 也不直接写入 Collector。正式对外提供看板时，必须在 Collector 前增加 HTTPS、认证和访问
 控制，不得把无认证的标准库 HTTP 服务直接暴露到公网。
 
 SSH Pull Collector 对不同控制宿主机并发拉取，但同一轮内每个目标只执行一组顺序任务，不重叠启动
@@ -85,7 +84,6 @@ python3 dashboard/dashboard_server.py --source files --root /data/boom/deploymen
 python3 dashboard/dashboard_server.py --source files --manifest /path/to/monitor-manifest.json --port 8787
 ~~~
 
-Collector 提供 `POST /api/v1/monitor/snapshots` 和 `POST /api/v1/incidents/events` 写入接口供兼容模式使用；
 看板使用只读查询 API。Pi/Agent 在诊断开始、诊断完成、等待用户、执行恢复、开始验收和
 最终恢复时只通过共享入口写入控制机事件文件；SSH Pull 下一轮读取这些结构化字段并同步到看板。
 SSH Pull 暂时不可达时，中央 Collector 保留上一次成功快照，并在下一轮继续拉取；Agent 不维护看板推送队列。
@@ -115,8 +113,8 @@ RestartSec=5
 KillMode=control-group
 ~~~
 
-示例中的 `<deployment_key>` 必须替换为当前模型服务部署的实际值。启用中央看板时，
-`/etc/boom/fault-monitor.env` 以 `0600` 权限保存 `BOOM_DASHBOARD_TOKEN=<token>`；未启用时该文件可以不存在。
+示例中的 `<deployment_key>` 必须替换为当前模型服务部署的实际值。中央 SSH Pull 模式不需要
+`fault-monitor.env` 中的看板 Token。
 Agent 必须先完成 deployment_key 路由登记再启动 systemd 单元。用户主动停止监控时先停止该单元，防止 systemd 自动重新拉起监控进程，再使用 monitor-state.json 校验并精确处理当前进程。
 
 ## 3. 监控清单契约（monitor-manifest.json）
@@ -232,9 +230,6 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - deployment_dir：控制宿主机上当前模型服务部署的独立目录。未指定时默认使用 `/data/boom/deployment/<deployment_key>`；用户指定其他目录时使用用户指定的绝对路径。多个可独立恢复的模型服务部署不得共用该目录，避免 monitor-state.json 和 events 相互覆盖；
 - control_host.ssh_target：Agent 从 Pi 容器通过 SSH 读取事件和部署资料时使用的目标；
 - agent_notify.endpoint：监控进程向 Pi Extension 上报事件的 HTTP 地址，必须是监控进程可送达的地址。Pi Extension 在拥有监听器的 Pi 会话期间固定监听 `0.0.0.0:8765`；清单默认使用控制宿主机可达的 Pi 所在机器实际 IP，例如 `http://192.168.1.100:8765/v1/fault-events`，不得把监听地址 `0.0.0.0` 写入 endpoint。直连不可达时，才使用 Pi 主动建立的 SSH 反向隧道，并把 endpoint 配置为控制宿主机上的隧道落点。后续 Pi 会话不能复用同一监听端口，必须切换端口所有权并重新登记路由后才能接管。通知接口无认证，只适用于受控网络，不得暴露到公网或其他不受信任网络；
-- `dashboard_publish.endpoint`：仅供允许被监控机器主动连接 Collector 的 HTTP 推送模式使用。中央 SSH 拉取模式不配置该字段，由中央服务器的 `ssh-pull-config.json` 管理连接；
-- `dashboard_publish.token_env`：保存 Collector Bearer Token 的环境变量名，默认 `BOOM_DASHBOARD_TOKEN`。清单只记录环境变量名，不能记录 Token 值；
-- `dashboard_publish.timeout_seconds`：单次中央上报的网络等待时间，默认 5 秒。上报在独立线程执行，失败数据保存在 `deployment_dir/dashboard-outbox/`，不能阻塞探针循环；
 - probe_timeout_seconds：单次 SSH 或检查命令的最长等待时间；
 - `probe_interval_seconds` 控制基础全量巡检周期；
 - `business_probe_interval_seconds` 控制 `business_probe_command` 的最短执行间隔，默认 600 秒。监控启动后的第一轮会立即执行一次业务探测，后续基础巡检只执行部署形态对应的状态检查、进程、readiness、NPU 和日志探测，直到业务探测周期到期；
@@ -242,7 +237,7 @@ monitor-manifest.json 是部署完成后生成的部署事实输入，供监控�
 - `monitor-state.json.monitor_started_at` 保存本次监控进程首次启动时间。中央面板的近 24 小时状态格子会将该时间之前的小时标为“未监控”，不会把部署接入前的时间伪装成健康记录；旧状态文件没有该字段时不推断历史监控时间；
 - services：本次部署中需要持续观察的服务；
 - service_id：服务实例的稳定标识，例如 `router-0`、`prefill-0` 或 `model-0`；
-- role：服务身份，必须使用小写短横线格式，并由 Agent 根据部署事实填写。常见值包括 `router`、`prefill`、`decode`、`proxy`、`kv-master`、`kv-worker`、`embedding`、`reranker` 和单节点模型的 `inference`；没有可区分的组件职责时使用 `generic`。`role` 描述服务功能，不表示宿主机名称、容器名、部署形态或恢复组。新生成的清单必须填写该字段；读取缺少 `role` 的旧清单时可以兼容推断，但 Agent 应在重新生成清单时补齐；
+- role：服务身份，由 Agent 根据部署事实填写，例如 `master`、`worker`、`prefill`、`decode`、`proxy` 或 `mooncake`；`role` 描述服务功能，不表示宿主机名称、容器名、部署形态或恢复组；
 - host：服务所在目标宿主机的 SSH 目标；
 - container：`deployment_mode=container` 时的精确容器名；`deployment_mode=bare_metal` 时省略；
 - recovery_group：最小恢复单元的稳定标识；同一 rank 组或角色组应使用相同值；单服务使用自身 service_id；

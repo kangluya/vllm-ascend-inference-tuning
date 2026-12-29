@@ -18,7 +18,7 @@ test("18 hosts in one model, with independent fault, diagnosis and recovery", ()
   const nodes = nodeInventory(services, incidents);
   assert.equal(nodes.length, 18);
   assert.deepEqual(nodes.filter(n => n.status !== "healthy").map(n => n.status), ["fault", "fault", "recovering"]);
-  assert.equal(nodes.filter(n => n.role === "Decode").length, 12);
+  assert.equal(nodes.filter(n => n.role === "decode").length, 12);
   assert.ok(nodes[3].search.includes("prefill-3"));
 });
 
@@ -60,7 +60,11 @@ test("keep each of 1000 hosts accessible when roles are collapsed", () => {
 });
 
 test("derive service identity groups from explicit roles or instance names", () => {
-  assert.equal(roleOf(service("router-0", "node-a")), "Router");
-  assert.equal(roleOf(service("prefill-1", "node-b")), "Prefill");
-  assert.equal(roleOf({service_id: "model-worker", config: {host: "node-c"}}), "其他");
+  assert.equal(roleOf(service("router-0", "node-a")), "router");
+  assert.equal(roleOf(service("prefill-1", "node-b")), "prefill");
+  assert.equal(
+    roleOf({service_id: "kv-master-0", config: {host: "node-c", role: "kv-master"}}),
+    "kv-master",
+  );
+  assert.equal(roleOf({service_id: "model-worker", config: {host: "node-c"}}), "未声明角色");
 });

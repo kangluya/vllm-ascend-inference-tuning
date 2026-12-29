@@ -20,15 +20,14 @@ from typing import Any, Mapping
 from urllib.parse import parse_qs, unquote, urlparse
 
 try:
-    from .collector_store import CollectorValidationError, SQLiteCollectorStore
+    from .collector_store import SQLiteCollectorStore
 except ImportError:  # Direct script execution.
-    from collector_store import CollectorValidationError, SQLiteCollectorStore
+    from collector_store import SQLiteCollectorStore
 
 LOGGER = logging.getLogger("fault_monitor_dashboard")
 RESOLVED_STATES = {"recovered", "recovered_degraded", "recovered_observed"}
 UNKNOWN_SIGNALS = {"probe_execution_error"}
 STATIC_ROOT = Path(__file__).with_name("web")
-MAX_INGEST_BODY_BYTES = 2 * 1024 * 1024
 RECOVERY_DURATION_BUCKETS = (
     ("< 10 分钟", 10 * 60),
     ("10 - 30 分钟", 30 * 60),
@@ -1054,9 +1053,6 @@ def _json_bytes(payload: Any) -> bytes:
 
 def make_handler(
     repository: Any,
-    *,
-    collector_store: SQLiteCollectorStore | None = None,
-    ingest_token: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     class DashboardHandler(BaseHTTPRequestHandler):
         server_version = "FaultMonitorDashboard/2.0"
@@ -1071,24 +1067,6 @@ def make_handler(
 
         def _send_json(self, status: int, payload: Any) -> None:
             self._send_bytes(status, _json_bytes(payload), "application/json; charset=utf-8")
-
-        def _authorized(self) -> bool:
-            if not ingest_token:
-                return True
-            return self.headers.get("Authorization") == f"Bearer {ingest_token}"
-
-        def _read_json_body(self) -> Any:
-            raw_length = self.headers.get("Content-Length")
-            try:
-                length = int(raw_length or "0")
-            except ValueError as exc:
-                raise CollectorValidationError("invalid Content-Length") from exc
-            if length <= 0 or length > MAX_INGEST_BODY_BYTES:
-                raise CollectorValidationError("invalid request body size")
-            try:
-                return json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-                raise CollectorValidationError("request body must be JSON") from exc
 
         def _serve_static(self, relative_path: str) -> None:
             requested = (STATIC_ROOT / relative_path).resolve()
@@ -1157,48 +1135,6 @@ def make_handler(
                 return
             self._send_json(404, {"error": "not_found"})
 
-        def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
-            if collector_store is None:
-                self._send_json(404, {"accepted": False, "status": "not_found"})
-                return
-            if not self._authorized():
-                self._send_json(401, {"accepted": False, "status": "unauthorized"})
-                return
-            path = unquote(urlparse(self.path).path)
-            try:
-                payload = self._read_json_body()
-                if path == "/api/v1/monitor/snapshots":
-                    result = collector_store.ingest_snapshot(payload)
-                elif path == "/api/v1/incidents/events":
-                    result = collector_store.ingest_event(payload)
-                else:
-                    self._send_json(
-                        404, {"accepted": False, "status": "not_found"}
-                    )
-                    return
-            except CollectorValidationError as exc:
-                self._send_json(
-                    400,
-                    {
-                        "accepted": False,
-                        "status": "invalid_request",
-                        "error": str(exc),
-                    },
-                )
-                return
-            except Exception as exc:
-                LOGGER.exception("collector ingest failed")
-                self._send_json(
-                    503,
-                    {
-                        "accepted": False,
-                        "status": "storage_unavailable",
-                        "error": str(exc),
-                    },
-                )
-                return
-            self._send_json(202, result)
-
         def log_message(self, format: str, *args: Any) -> None:
             LOGGER.info("%s - %s", self.address_string(), format % args)
 
@@ -1230,11 +1166,6 @@ def parse_args() -> argparse.Namespace:
         default=Path("dashboard-data/collector.db"),
         help="SQLite database used in collector mode",
     )
-    parser.add_argument(
-        "--ingest-token-env",
-        default="BOOM_DASHBOARD_TOKEN",
-        help="environment variable containing the optional ingest bearer token",
-    )
     parser.add_argument("--bind", default="127.0.0.1", help="listen address")
     parser.add_argument("--port", type=int, default=8787, help="listen port")
     parser.add_argument(
@@ -1261,14 +1192,9 @@ def main() -> None:
             root=None if args.manifest else root,
             manifest=args.manifest,
         )
-    ingest_token = os.environ.get(args.ingest_token_env) if store else None
     server = ThreadingHTTPServer(
         (args.bind, args.port),
-        make_handler(
-            repository,
-            collector_store=store,
-            ingest_token=ingest_token,
-        ),
+        make_handler(repository),
     )
     LOGGER.info("fault monitor dashboard listening on http://%s:%s", args.bind, args.port)
     try:

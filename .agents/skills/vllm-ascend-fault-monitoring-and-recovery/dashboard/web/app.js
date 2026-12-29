@@ -800,9 +800,8 @@ function renderMatrix(nodes) {
       groups.get(role).push({node, service});
     }
   }
-  const roleOrder = new Map(["Router", "Prefill", "Decode", "Proxy", "Master", "Worker", "Mooncake", "其他"].map((role, index) => [role, index]));
   const grouped = [...groups.entries()].sort((a, b) =>
-    (roleOrder.get(a[0]) ?? 99) - (roleOrder.get(b[0]) ?? 99) || a[0].localeCompare(b[0]));
+    a[0].localeCompare(b[0], "zh-CN"));
   const matrix = $("#node-matrix");
   const scroll = matrix.scrollTop;
   matrix.innerHTML = grouped.map(([role, entries]) => {

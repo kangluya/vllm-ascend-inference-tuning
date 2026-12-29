@@ -4,7 +4,7 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.error import HTTPError
-from urllib.request import Request, urlopen
+from urllib.request import urlopen
 
 from dashboard.collector_store import CollectorValidationError, SQLiteCollectorStore
 from dashboard.dashboard_server import (
@@ -876,62 +876,6 @@ class DashboardRepositoryTests(unittest.TestCase):
                     )
             finally:
                 store.close()
-
-    def test_collector_http_ingest_requires_configured_token(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            store = SQLiteCollectorStore(Path(directory) / "collector.db")
-            repository = CollectorDashboardRepository(store)
-            server = ThreadingHTTPServer(
-                ("127.0.0.1", 0),
-                make_handler(
-                    repository,
-                    collector_store=store,
-                    ingest_token="secret-token",
-                ),
-            )
-            try:
-                port = server.server_address[1]
-                import threading
-
-                thread = threading.Thread(target=server.serve_forever, daemon=True)
-                thread.start()
-                body = json.dumps(
-                    {
-                        "deployment_key": "deployment-1",
-                        "monitor_id": "host-a",
-                        "sequence": 1,
-                        "observed_at": datetime.now(timezone.utc).isoformat(),
-                        "services": [],
-                        "incidents": [],
-                    }
-                ).encode("utf-8")
-                unauthorized = Request(
-                    f"http://127.0.0.1:{port}/api/v1/monitor/snapshots",
-                    data=body,
-                    headers={"Content-Type": "application/json"},
-                    method="POST",
-                )
-                with self.assertRaises(HTTPError) as error:
-                    urlopen(unauthorized)
-                self.assertEqual(error.exception.code, 401)
-
-                authorized = Request(
-                    f"http://127.0.0.1:{port}/api/v1/monitor/snapshots",
-                    data=body,
-                    headers={
-                        "Content-Type": "application/json",
-                        "Authorization": "Bearer secret-token",
-                    },
-                    method="POST",
-                )
-                with urlopen(authorized) as response:
-                    self.assertEqual(response.status, 202)
-                self.assertEqual(repository.dashboard()["summary"]["deployment_count"], 1)
-            finally:
-                server.shutdown()
-                server.server_close()
-                store.close()
-
 
 if __name__ == "__main__":
     unittest.main()
