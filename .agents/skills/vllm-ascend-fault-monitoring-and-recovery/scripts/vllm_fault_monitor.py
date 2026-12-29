@@ -17,15 +17,17 @@ import re
 import signal
 import shlex
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Iterator, Mapping, Sequence
 
 LOGGER = logging.getLogger("vllm_fault_monitor")
 # Resolved states release the recovery group for a new incident. The monitor
@@ -33,6 +35,29 @@ LOGGER = logging.getLogger("vllm_fault_monitor")
 RESOLVED_STATES = {"recovered", "recovered_degraded", "recovered_observed"}
 AUTO_RECOVERY_ELIGIBLE_STATES = {"detected", "failed", "waiting_for_user"}
 AUTO_RECOVERY_HEALTH_CONFIRMATIONS = 3
+AGENT_STATUSES = {
+    "processing",
+    "waiting_for_user",
+    "recovered",
+    "recovered_degraded",
+    "failed",
+}
+MONITOR_STATUSES = {"detected", "recovered_observed"}
+INCIDENT_STATUSES = AGENT_STATUSES | MONITOR_STATUSES
+AGENT_UPDATE_FIELDS = (
+    "agent_status",
+    "diagnosis",
+    "recovery_plan",
+    "recovery",
+    "validation",
+)
+INCIDENT_LOCK_TIMEOUT_SECONDS = 5.0
+STALE_LOCK_SECONDS = 60.0
+INCIDENT_APPEND_ATTEMPTS = 3
+APPEND_APPENDED = "appended"
+APPEND_LOCKED = "locked"
+APPEND_RESOLVED = "resolved"
+APPEND_INVALID = "invalid"
 MAX_EVIDENCE = 2000
 MAX_INCIDENT_EVIDENCE = 100
 SOFT_SIGNAL_CONFIRMATIONS = 3
@@ -108,6 +133,89 @@ def atomic_write_json(path: Path, value: Mapping[str, Any]) -> None:
         encoding="utf-8",
     )
     os.replace(temporary, path)
+
+
+def _incident_lock_path(incident_path: Path) -> Path:
+    return incident_path.parent / ".locks" / f"{incident_path.name}.lock"
+
+
+def _remove_incident_lock(lock_path: Path) -> None:
+    try:
+        lock_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as exc:
+        LOGGER.warning("cannot remove incident lock %s: %s", lock_path, exc)
+
+
+@contextmanager
+def incident_lock(
+    incident_path: Path,
+    timeout_seconds: float = INCIDENT_LOCK_TIMEOUT_SECONDS,
+) -> Iterator[bool]:
+    """Serialize Monitor and Agent read-modify-write updates for one incident."""
+
+    lock_path = _incident_lock_path(incident_path)
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        LOGGER.warning("cannot create incident lock directory: %s", exc)
+        yield False
+        return
+
+    acquired = False
+    deadline = time.monotonic() + timeout_seconds
+    while not acquired and time.monotonic() < deadline:
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                stale = time.time() - lock_path.stat().st_mtime >= STALE_LOCK_SECONDS
+            except OSError:
+                stale = False
+            if stale:
+                LOGGER.warning("breaking stale incident lock %s", lock_path)
+                _remove_incident_lock(lock_path)
+                continue
+            time.sleep(0.05)
+        except OSError as exc:
+            LOGGER.warning("cannot create incident lock %s: %s", lock_path, exc)
+            break
+        else:
+            try:
+                os.write(descriptor, f"{os.getpid()} {utc_now()}\n".encode("utf-8"))
+            except OSError:
+                pass
+            finally:
+                os.close(descriptor)
+            acquired = True
+
+    try:
+        yield acquired
+    finally:
+        if acquired:
+            _remove_incident_lock(lock_path)
+
+
+def effective_incident_status(incident: Mapping[str, Any]) -> str | None:
+    """Compute the effective status while preserving monitor recovery precedence."""
+
+    monitor_status = str(incident.get("monitor_status") or "")
+    if monitor_status == "recovered_observed":
+        return monitor_status
+    agent_status = str(incident.get("agent_status") or "")
+    if agent_status in AGENT_STATUSES:
+        return agent_status
+    # Legacy Agent writes updated the top-level status directly. Preserve that
+    # interpretation while old event files are migrated to agent_status.
+    legacy_status = str(incident.get("status") or "")
+    if legacy_status in AGENT_STATUSES:
+        return legacy_status
+    if legacy_status in MONITOR_STATUSES:
+        return legacy_status
+    if monitor_status in MONITOR_STATUSES:
+        return monitor_status
+    return legacy_status or None
 
 
 def process_start_time(pid: int) -> str:
@@ -498,7 +606,7 @@ def _find_open_incident(
         item = read_json(path, {})
         if not isinstance(item, dict):
             continue
-        if item.get("status") in RESOLVED_STATES:
+        if effective_incident_status(item) in RESOLVED_STATES:
             continue
         if (item.get("signals") == [PROBE_EXECUTION_ERROR]) != probe_only:
             continue
@@ -521,73 +629,114 @@ def append_incident_evidence(
     confirmation_count: int = 1,
     first_failed_at: str | None = None,
     suppressed_by: str | None = None,
-) -> None:
-    incident = read_json(path, {})
-    if not isinstance(incident, dict):
-        return
-    service_id = str(service.get("service_id") or service.get("container") or "unknown")
-    affected = incident.setdefault("affected_services", [])
-    if isinstance(affected, list) and service_id not in affected:
-        affected.append(service_id)
-    if suppressed_by is None:
-        existing_signals = incident.setdefault("signals", [])
-        if isinstance(existing_signals, list):
-            incident["signals"] = sorted(set(existing_signals).union(signals))
-    else:
-        suppressed_signals = incident.setdefault("suppressed_signals", {})
-        if isinstance(suppressed_signals, dict):
-            for signal in signals:
-                suppressed_signals[signal] = int(suppressed_signals.get(signal, 0) or 0) + 1
-    existing_evidence = incident.setdefault("evidence", [])
-    if isinstance(existing_evidence, list):
-        evidence_kind = "suppressed_dependency" if suppressed_by else "monitor_probe"
-        now = utc_now()
-        items = [truncate(item) for item in evidence]
-        target = None
-        for entry in reversed(existing_evidence):
-            if not isinstance(entry, dict):
-                continue
-            if entry.get("kind") != evidence_kind or entry.get("service") != service_id:
-                continue
-            previous = entry.get("items")
-            same_items = (
-                isinstance(previous, list)
-                and previous
-                and {str(value) for value in previous} == set(items)
-            )
-            if not same_items:
-                break
-            target = entry
-            break
-        if target is not None:
-            target["repeat_count"] = int(target.get("repeat_count", 1) or 1) + 1
-            target["last_seen_at"] = now
+) -> str:
+    """Merge monitor evidence into the latest incident under its lock."""
+
+    with incident_lock(path) as acquired:
+        if not acquired:
+            LOGGER.warning("skip evidence append for %s: lock busy", path)
+            return APPEND_LOCKED
+        incident = read_json(path, {})
+        if not isinstance(incident, dict):
+            return APPEND_INVALID
+        if effective_incident_status(incident) in RESOLVED_STATES:
+            return APPEND_RESOLVED
+        service_id = str(service.get("service_id") or service.get("container") or "unknown")
+        affected = incident.setdefault("affected_services", [])
+        if isinstance(affected, list) and service_id not in affected:
+            affected.append(service_id)
+        if suppressed_by is None:
+            existing_signals = incident.setdefault("signals", [])
+            if isinstance(existing_signals, list):
+                incident["signals"] = sorted(set(existing_signals).union(signals))
         else:
-            existing_evidence.append(
-                {
-                    "kind": evidence_kind,
-                    "service": service_id,
-                    "items": items,
-                    "first_seen_at": now,
-                    "last_seen_at": now,
-                    "repeat_count": 1,
-                    **({"suppressed_by": suppressed_by} if suppressed_by else {}),
-                }
-            )
-        if len(existing_evidence) > MAX_INCIDENT_EVIDENCE:
-            dropped = len(existing_evidence) - MAX_INCIDENT_EVIDENCE
-            incident["evidence_dropped"] = int(incident.get("evidence_dropped", 0) or 0) + dropped
-            del existing_evidence[:-MAX_INCIDENT_EVIDENCE]
-    if suppressed_by is not None:
-        incident["suppressed_count"] = int(incident.get("suppressed_count", 0) or 0) + 1
-    incident["confirmation_count"] = max(
-        int(incident.get("confirmation_count", 1) or 1), confirmation_count
-    )
-    if first_failed_at is not None and not incident.get("first_failed_at"):
-        incident["first_failed_at"] = first_failed_at
-    incident["last_observation"] = dict(observation)
-    incident["updated_at"] = utc_now()
-    atomic_write_json(path, incident)
+            suppressed_signals = incident.setdefault("suppressed_signals", {})
+            if isinstance(suppressed_signals, dict):
+                for signal in signals:
+                    suppressed_signals[signal] = int(suppressed_signals.get(signal, 0) or 0) + 1
+        existing_evidence = incident.setdefault("evidence", [])
+        if isinstance(existing_evidence, list):
+            evidence_kind = "suppressed_dependency" if suppressed_by else "monitor_probe"
+            now = utc_now()
+            items = [truncate(item) for item in evidence]
+            target = None
+            for entry in reversed(existing_evidence):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("kind") != evidence_kind or entry.get("service") != service_id:
+                    continue
+                previous = entry.get("items")
+                same_items = (
+                    isinstance(previous, list)
+                    and previous
+                    and {str(value) for value in previous} == set(items)
+                )
+                if not same_items:
+                    break
+                target = entry
+                break
+            if target is not None:
+                target["repeat_count"] = int(target.get("repeat_count", 1) or 1) + 1
+                target["last_seen_at"] = now
+            else:
+                existing_evidence.append(
+                    {
+                        "kind": evidence_kind,
+                        "service": service_id,
+                        "items": items,
+                        "first_seen_at": now,
+                        "last_seen_at": now,
+                        "repeat_count": 1,
+                        **({"suppressed_by": suppressed_by} if suppressed_by else {}),
+                    }
+                )
+            if len(existing_evidence) > MAX_INCIDENT_EVIDENCE:
+                dropped = len(existing_evidence) - MAX_INCIDENT_EVIDENCE
+                incident["evidence_dropped"] = int(incident.get("evidence_dropped", 0) or 0) + dropped
+                del existing_evidence[:-MAX_INCIDENT_EVIDENCE]
+        if suppressed_by is not None:
+            incident["suppressed_count"] = int(incident.get("suppressed_count", 0) or 0) + 1
+        incident["confirmation_count"] = max(
+            int(incident.get("confirmation_count", 1) or 1), confirmation_count
+        )
+        if first_failed_at is not None and not incident.get("first_failed_at"):
+            incident["first_failed_at"] = first_failed_at
+        incident["last_observation"] = dict(observation)
+        incident["updated_at"] = utc_now()
+        atomic_write_json(path, incident)
+        return APPEND_APPENDED
+
+
+def update_incident(
+    path: Path,
+    updates: Mapping[str, Any],
+    *,
+    timeout_seconds: float = INCIDENT_LOCK_TIMEOUT_SECONDS,
+) -> dict[str, Any] | None:
+    """Apply Agent-owned fields without overwriting Monitor-owned fields."""
+
+    payload = dict(updates)
+    if "status" in payload:
+        if "agent_status" in payload:
+            raise ValueError("use either status or agent_status, not both")
+        payload["agent_status"] = payload.pop("status")
+    unsupported = sorted(set(payload) - set(AGENT_UPDATE_FIELDS))
+    if unsupported:
+        raise ValueError("unsupported incident update fields: " + ", ".join(unsupported))
+    if "agent_status" in payload and payload["agent_status"] not in AGENT_STATUSES:
+        raise ValueError(f"unsupported Agent status: {payload['agent_status']!r}")
+    with incident_lock(path, timeout_seconds) as acquired:
+        if not acquired:
+            return None
+        incident = read_json(path, {})
+        if not isinstance(incident, dict):
+            raise ValueError(f"incident is missing or invalid: {path}")
+        for field, value in payload.items():
+            incident[field] = value
+        incident["status"] = effective_incident_status(incident) or "detected"
+        incident["updated_at"] = utc_now()
+        atomic_write_json(path, incident)
+        return incident
 
 
 def build_incident(
@@ -1098,7 +1247,7 @@ class Monitor:
             return None
         for path in self.events_dir.glob("incident-*.json"):
             item = read_json(path, {})
-            if not isinstance(item, dict) or item.get("status") != "processing":
+            if not isinstance(item, dict) or effective_incident_status(item) != "processing":
                 continue
             if item.get("signals") == [PROBE_EXECUTION_ERROR]:
                 continue
@@ -1146,17 +1295,22 @@ class Monitor:
         probe_results: Mapping[str, Mapping[str, Any]],
         *,
         periodic: bool,
+        preserve_missing: set[str] | None = None,
     ) -> dict[str, tuple[int, str]]:
         service_id = str(service.get("service_id") or service.get("container") or "unknown")
         previous = self.unknown_probe_streaks.get(service_id, {})
+        preserve_missing = preserve_missing or set()
         if not periodic:
             for name, detail in probe_results.items():
                 if detail["outcome"] != "unknown":
                     previous.pop(name, None)
             return {}
 
-        # Rebuild each round so a skipped check breaks the consecutive streak.
+        # A conclusive check or removed probe breaks the streak. A probe skipped
+        # only because of frequency reduction keeps its prior count, but does
+        # not add another observation or report the same threshold again.
         current: dict[str, tuple[int, str]] = {}
+        observed: set[str] = set()
         now = utc_now()
         for name, detail in probe_results.items():
             kind = detail["kind"]
@@ -1166,14 +1320,19 @@ class Monitor:
                 continue  # The first SSH failure already has a hard signal.
             count, first_seen = previous.get(name, (0, now))
             current[name] = (count + 1, first_seen)
+            observed.add(name)
+        for name in preserve_missing:
+            if name not in current and name in previous:
+                current[name] = previous[name]
 
         if current:
             self.unknown_probe_streaks[service_id] = current
         else:
             self.unknown_probe_streaks.pop(service_id, None)
         return {
-            name: streak for name, streak in current.items()
-            if streak[0] >= UNKNOWN_PROBE_CONFIRMATIONS
+            name: streak
+            for name, streak in current.items()
+            if name in observed and streak[0] >= UNKNOWN_PROBE_CONFIRMATIONS
         }
 
     def _base_probes_healthy(
@@ -1260,7 +1419,7 @@ class Monitor:
                 continue
             if incident.get("recovery_group") != recovery_group:
                 continue
-            if incident.get("status") not in AUTO_RECOVERY_ELIGIBLE_STATES:
+            if effective_incident_status(incident) not in AUTO_RECOVERY_ELIGIBLE_STATES:
                 continue
             if "business_failed" in incident.get("signals", []):
                 has_business_failure = True
@@ -1314,15 +1473,20 @@ class Monitor:
             return
         observed_at = utc_now()
         for path in self.events_dir.glob("incident-*.json"):
-            incident = read_json(path, {})
-            if not isinstance(incident, dict):
-                continue
-            if incident.get("recovery_group") != recovery_group:
-                continue
-            if incident.get("status") not in AUTO_RECOVERY_ELIGIBLE_STATES:
-                continue
-            incident["status"] = "recovered_observed"
-            incident["auto_recovery"] = {
+            with incident_lock(path) as acquired:
+                if not acquired:
+                    LOGGER.warning("skip auto recovery update for %s: lock busy", path)
+                    continue
+                incident = read_json(path, {})
+                if not isinstance(incident, dict):
+                    continue
+                if incident.get("recovery_group") != recovery_group:
+                    continue
+                if effective_incident_status(incident) not in AUTO_RECOVERY_ELIGIBLE_STATES:
+                    continue
+                incident["status"] = "recovered_observed"
+                incident["monitor_status"] = "recovered_observed"
+                incident["auto_recovery"] = {
                 "actor": "monitor",
                 "reason": "base_probes_healthy",
                 "healthy_rounds": healthy_rounds,
@@ -1331,26 +1495,26 @@ class Monitor:
                 "observed_at": observed_at,
                 "probe_sequence": sequence,
                 "healthy_services": list(healthy_services),
-            }
-            evidence = incident.setdefault("evidence", [])
-            if isinstance(evidence, list):
-                evidence.append(
-                    {
-                        "kind": "monitor_auto_recovery",
-                        "service": incident.get("service"),
-                        "items": [
-                            "base probes healthy for "
-                            f"{healthy_rounds} consecutive completed rounds"
-                        ],
-                        "first_seen_at": first_healthy_at,
-                        "last_seen_at": observed_at,
-                        "repeat_count": 1,
-                    }
-                )
-                if len(evidence) > MAX_INCIDENT_EVIDENCE:
-                    del evidence[:-MAX_INCIDENT_EVIDENCE]
-            incident["updated_at"] = observed_at
-            atomic_write_json(path, incident)
+                }
+                evidence = incident.setdefault("evidence", [])
+                if isinstance(evidence, list):
+                    evidence.append(
+                        {
+                            "kind": "monitor_auto_recovery",
+                            "service": incident.get("service"),
+                            "items": [
+                                "base probes healthy for "
+                                f"{healthy_rounds} consecutive completed rounds"
+                            ],
+                            "first_seen_at": first_healthy_at,
+                            "last_seen_at": observed_at,
+                            "repeat_count": 1,
+                        }
+                    )
+                    if len(evidence) > MAX_INCIDENT_EVIDENCE:
+                        del evidence[:-MAX_INCIDENT_EVIDENCE]
+                incident["updated_at"] = observed_at
+                atomic_write_json(path, incident)
             self.dashboard_publisher.enqueue_incident(incident)
             LOGGER.info(
                 "incident automatically marked recovered_observed: %s",
@@ -1417,6 +1581,10 @@ class Monitor:
             include_business_probe=include_business_probe,
         )
         observed_signals = _signals(observation)
+        preserve_business = (
+            not include_business_probe
+            and _command(service.get("business_probe_command")) is not None
+        )
         if "business_failed" in observed_signals:
             self.business_recovery_confirmed_services.pop(
                 _recovery_group(service), None
@@ -1425,7 +1593,7 @@ class Monitor:
             service,
             observed_signals,
             preserve_missing={"business_failed"}
-            if not include_business_probe and _command(service.get("business_probe_command"))
+            if preserve_business
             else None,
         )
         if signals:
@@ -1433,7 +1601,10 @@ class Monitor:
                 service, observation, evidence, trigger, signals, confirmation_count, first_failed_at
             )
         unknown_probes = self._confirm_unknown_probes(
-            service, observation["probe_results"], periodic=trigger is None
+            service,
+            observation["probe_results"],
+            periodic=trigger is None,
+            preserve_missing={"business_probe"} if preserve_business else None,
         )
         if PROBE_EXECUTION_ERROR in observed_signals or unknown_probes:
             for name in unknown_probes:
@@ -1478,28 +1649,34 @@ class Monitor:
     ) -> None:
         service_id = str(service.get("service_id") or service.get("container"))
         recovery_group = _recovery_group(service)
-        if set(signals).issubset(SOFT_SIGNALS):
-            dependency_incident = self._processing_dependency_incident(service)
-            if dependency_incident is not None:
-                append_incident_evidence(
-                    dependency_incident[0],
-                    service,
-                    observation,
-                    evidence,
-                    signals,
-                    confirmation_count,
-                    first_failed_at,
-                    suppressed_by=dependency_incident[1],
-                )
-                updated = read_json(dependency_incident[0], {})
-                if isinstance(updated, Mapping):
-                    self.dashboard_publisher.enqueue_incident(updated)
-                return
-        existing = _find_open_incident(
-            self.events_dir, recovery_group, probe_only=signals == [PROBE_EXECUTION_ERROR]
-        )
-        if existing is not None:
-            append_incident_evidence(
+        for _ in range(INCIDENT_APPEND_ATTEMPTS):
+            if set(signals).issubset(SOFT_SIGNALS):
+                dependency_incident = self._processing_dependency_incident(service)
+                if dependency_incident is not None:
+                    outcome = append_incident_evidence(
+                        dependency_incident[0],
+                        service,
+                        observation,
+                        evidence,
+                        signals,
+                        confirmation_count,
+                        first_failed_at,
+                        suppressed_by=dependency_incident[1],
+                    )
+                    if outcome in {APPEND_APPENDED, APPEND_LOCKED}:
+                        updated = read_json(dependency_incident[0], {})
+                        if isinstance(updated, Mapping):
+                            self.dashboard_publisher.enqueue_incident(updated)
+                        return
+                    continue
+            existing = _find_open_incident(
+                self.events_dir,
+                recovery_group,
+                probe_only=signals == [PROBE_EXECUTION_ERROR],
+            )
+            if existing is None:
+                break
+            outcome = append_incident_evidence(
                 existing,
                 service,
                 observation,
@@ -1508,10 +1685,11 @@ class Monitor:
                 confirmation_count,
                 first_failed_at,
             )
-            updated = read_json(existing, {})
-            if isinstance(updated, Mapping):
-                self.dashboard_publisher.enqueue_incident(updated)
-            return
+            if outcome in {APPEND_APPENDED, APPEND_LOCKED}:
+                updated = read_json(existing, {})
+                if isinstance(updated, Mapping):
+                    self.dashboard_publisher.enqueue_incident(updated)
+                return
         incident = build_incident(
             self.manifest,
             service,
@@ -1649,7 +1827,7 @@ class Monitor:
             if not isinstance(payload, dict):
                 self.report_queue.task_done()
                 continue
-            if payload.get("status") in RESOLVED_STATES:
+            if effective_incident_status(payload) in RESOLVED_STATES:
                 self.report_queue.task_done()
                 continue
             body = {
@@ -1689,7 +1867,7 @@ class Monitor:
                         break
             if not delivered:
                 latest = read_json(path, {})
-                if isinstance(latest, dict) and latest.get("status") in RESOLVED_STATES:
+                if isinstance(latest, dict) and effective_incident_status(latest) in RESOLVED_STATES:
                     self.report_queue.task_done()
                     continue
                 self.report_queue.put(path)
@@ -1700,7 +1878,7 @@ class Monitor:
             return
         for path in sorted(self.events_dir.glob("incident-*.json")):
             item = read_json(path, {})
-            if isinstance(item, dict) and item.get("status") in {"detected", "processing"}:
+            if isinstance(item, dict) and effective_incident_status(item) in {"detected", "processing"}:
                 self.report_queue.put(path)
 
     def run(self) -> int:
@@ -1730,14 +1908,59 @@ class Monitor:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--manifest", required=True, type=Path)
+    parser = argparse.ArgumentParser(
+        description="Resident fault monitor and shared incident update entry."
+    )
+    parser.add_argument("--manifest", type=Path)
     parser.add_argument(
         "--export-dashboard",
         action="store_true",
         help="print one sanitized dashboard snapshot and exit without probing",
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--update-incident",
+        type=Path,
+        dest="update_incident",
+        help="update Agent-owned incident fields under the incident lock",
+    )
+    parser.add_argument(
+        "--input",
+        type=Path,
+        help="JSON update file; reads stdin when omitted",
+    )
+    args = parser.parse_args()
+    if (args.manifest is None) == (args.update_incident is None):
+        parser.error("exactly one of --manifest or --update-incident is required")
+    if (
+        args.update_incident is not None
+        and args.input is None
+        and (sys.stdin is None or sys.stdin.isatty())
+    ):
+        parser.error("--update-incident requires JSON on stdin or --input")
+    if args.update_incident is not None and args.export_dashboard:
+        parser.error("--export-dashboard cannot be used with --update-incident")
+    return args
+
+
+def run_incident_update(incident_path: Path, input_path: Path | None) -> int:
+    try:
+        raw = (
+            input_path.read_text(encoding="utf-8")
+            if input_path is not None
+            else sys.stdin.read()
+        )
+        updates = json.loads(raw)
+        if not isinstance(updates, dict):
+            raise ValueError("incident update payload must be an object")
+        updated = update_incident(incident_path, updates)
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
+        LOGGER.error("cannot update incident: %s", exc)
+        return 2
+    if updated is None:
+        LOGGER.error("incident lock busy; retry the update")
+        return 3
+    print(json.dumps(updated, ensure_ascii=False, indent=2))
+    return 0
 
 
 def main() -> int:
@@ -1746,6 +1969,8 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s %(message)s",
     )
     args = parse_args()
+    if args.update_incident is not None:
+        return run_incident_update(args.update_incident, args.input)
     monitor = Monitor(args.manifest)
     if args.export_dashboard:
         print(json.dumps(monitor.dashboard_snapshot(), ensure_ascii=False))

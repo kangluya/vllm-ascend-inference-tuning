@@ -13,8 +13,10 @@ from scripts.vllm_fault_monitor import (
     atomic_write_json,
     append_incident_evidence,
     build_incident,
+    update_incident,
     npu_health_ok,
     read_json,
+    run_incident_update,
     validate_manifest,
     _find_open_incident,
     _service_probe,
@@ -226,6 +228,44 @@ class FaultProbeTests(unittest.TestCase):
                 incident = read_json(monitor.report_queue.get_nowait(), {})
             self.assertEqual(incident["signals"], ["probe_execution_error"])
             self.assertEqual(incident["confirmation_count"], 3)
+
+    def test_business_probe_unknown_streak_survives_skipped_rounds(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "monitor-manifest.json"
+            service = self.service(
+                business_probe_command=["curl", "-fsS", "http://localhost/health"]
+            )
+            atomic_write_json(path, {"services": [service]})
+            monitor = Monitor(path)
+            timeout = {
+                "business_probe": {
+                    "outcome": "unknown",
+                    "kind": "http_timeout",
+                }
+            }
+
+            self.assertEqual(
+                monitor._confirm_unknown_probes(
+                    service, timeout, periodic=True
+                ),
+                {},
+            )
+            self.assertEqual(
+                monitor._confirm_unknown_probes(
+                    service, timeout, periodic=True
+                ),
+                {},
+            )
+            self.assertEqual(
+                monitor._confirm_unknown_probes(
+                    service, {}, periodic=True, preserve_missing={"business_probe"}
+                ),
+                {},
+            )
+            reported = monitor._confirm_unknown_probes(
+                service, timeout, periodic=True
+            )
+            self.assertEqual(reported["business_probe"][0], 3)
 
     def test_inspect_ssh_failure_only_reports_the_host_fault(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
@@ -606,6 +646,7 @@ class FaultMonitorTests(unittest.TestCase):
 
             updated = read_json(event_path, {})
             self.assertEqual(updated["status"], "recovered_observed")
+            self.assertEqual(updated["monitor_status"], "recovered_observed")
             self.assertEqual(updated["auto_recovery"]["healthy_rounds"], 3)
             self.assertEqual(updated["evidence"][-1]["kind"], "monitor_auto_recovery")
             self.assertIsNone(_find_open_incident(root / "events", "decode-group"))
@@ -1008,6 +1049,62 @@ class FaultMonitorTests(unittest.TestCase):
             self.assertEqual(entry["repeat_count"], 2)
             self.assertEqual(entry["first_seen_at"], first_seen)
             self.assertGreaterEqual(entry["last_seen_at"], first_seen)
+
+    def test_agent_update_preserves_monitor_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_group_incident(directory, "incident-a.json", "detected")
+            original = read_json(path, {})
+            updated = update_incident(
+                path,
+                {
+                    "status": "waiting_for_user",
+                    "diagnosis": {"summary": "需要人工确认"},
+                },
+            )
+            self.assertIsNotNone(updated)
+            current = read_json(path, {})
+            self.assertEqual(current["status"], "waiting_for_user")
+            self.assertEqual(current["agent_status"], "waiting_for_user")
+            self.assertEqual(current["monitor_status"], "detected")
+            self.assertEqual(current["signals"], original["signals"])
+            self.assertEqual(current["evidence"], original["evidence"])
+
+    def test_agent_update_rejects_monitor_owned_fields(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_group_incident(directory, "incident-a.json", "detected")
+            with self.assertRaises(ValueError):
+                update_incident(path, {"monitor_status": "recovered_observed"})
+
+    def test_incident_update_cli_maps_status_to_agent_status(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_group_incident(directory, "incident-a.json", "detected")
+            payload = Path(directory) / "agent-update.json"
+            payload.write_text(
+                json.dumps({"status": "processing", "diagnosis": {"summary": "复核中"}}),
+                encoding="utf-8",
+            )
+            with redirect_stdout(io.StringIO()):
+                self.assertEqual(run_incident_update(path, payload), 0)
+            current = read_json(path, {})
+            self.assertEqual(current["status"], "processing")
+            self.assertEqual(current["agent_status"], "processing")
+            self.assertEqual(current["monitor_status"], "detected")
+
+    def test_monitor_does_not_append_to_resolved_incident(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = self._write_group_incident(
+                directory, "incident-a.json", "recovered_observed"
+            )
+            before = read_json(path, {})
+            outcome = append_incident_evidence(
+                path,
+                {"service_id": "decode-0", "recovery_group": "decode-group"},
+                {"process_present": True},
+                ["process healthy"],
+                ["process_missing"],
+            )
+            self.assertEqual(outcome, "resolved")
+            self.assertEqual(read_json(path, {}), before)
 
     def test_changed_findings_append_new_evidence_entry(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

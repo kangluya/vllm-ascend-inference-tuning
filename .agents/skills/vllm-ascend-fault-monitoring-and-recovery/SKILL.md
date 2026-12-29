@@ -24,7 +24,7 @@ description: 为已验收的部署的模型服务初始化故障监控，持续�
 5. 复制并启动 systemd 监控单元，确认 `monitor-state.json` 和心跳正常；
 6. 收到事件后读取 incident、部署报告和命令记录，重新复核现场，并按本 Skill 的历史复盘要求检查以前的相似事件；
 7. 选择最小安全恢复范围，执行恢复并完成 readiness、通信、模型身份和真实 completion 验收；
-8. 更新 incident 状态：先原子写回事件文件并确认读回成功，再严格按照 `vllm_fault_publish_incident_event` 的字段 schema 推送同一状态；服务停止时先停监控，再按逆依赖顺序停止服务。
+8. 更新 incident 状态：通过控制宿主机上的 `vllm_fault_monitor.py --update-incident` 共享入口写入 Agent 字段。该入口会按 incident 加锁、重新读取最新文件，只更新 `agent_status`、`diagnosis`、`recovery_plan`、`recovery` 和 `validation`，并保留 Monitor 的 `monitor_status`、signals、观测和证据；成功后再严格按照 `vllm_fault_publish_incident_event` 的字段 schema 推送同一状态。服务停止时先停监控，再按逆依赖顺序停止服务。
 
 需要汇聚多个控制宿主机的状态时，在中央机器启动 Collector 模式：
 

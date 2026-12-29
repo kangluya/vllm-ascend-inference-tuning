@@ -423,7 +423,7 @@ function renderFaultProgress() {
   more.setAttribute("aria-expanded", String(state.expanded));
   const list = $("#fault-progress-list");
   list.classList.toggle("expanded", state.expanded);
-  const empty = history ? "暂无已恢复事件" : "当前无未恢复事件";
+  const empty = history ? "暂无已恢复事件" : "当前无异常事件";
   list.innerHTML = (state.expanded ? rows : rows.slice(0, PAGE_SIZE)).map((group) => incidentRow(group, history)).join("")
     || `<div class="empty-state">${empty}</div>`;
 }
