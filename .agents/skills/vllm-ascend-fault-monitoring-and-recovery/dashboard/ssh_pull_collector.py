@@ -449,8 +449,10 @@ def _service_availability(snapshot: Mapping[str, Any] | None) -> dict[str, dict[
         if not service_id:
             continue
         config = service.get("config") if isinstance(service.get("config"), Mapping) else {}
+        raw_status = service.get("availability_status")
+        status = str(raw_status).strip() if raw_status is not None else ""
         result[service_id] = {
-            "status": str(service.get("availability_status") or "online"),
+            "status": status or None,
             "node": config.get("host"),
             "role": config.get("role"),
         }
@@ -473,13 +475,20 @@ def _availability_events(
         old = previous_services.get(service_id)
         if old is None:
             continue
-        previous_status = str(old.get("status") or "online")
+        previous_status = str(old.get("status") or "").strip()
         current_status = service["status"]
+        if current_status not in {"online", "scheduled_offline", "starting", "fault"}:
+            continue
+        if previous_status not in {"online", "scheduled_offline", "starting", "fault"}:
+            continue
         event_type = ""
         summary = ""
         if current_status == "scheduled_offline" and previous_status != "scheduled_offline":
             event_type = "service_offline"
             summary = "服务进入计划下线状态"
+        elif current_status == "starting" and previous_status != "starting":
+            event_type = "service_starting"
+            summary = "服务进入启动观察期"
         elif current_status == "online":
             service_history = [
                 item for item in previous_events
@@ -491,7 +500,8 @@ def _availability_events(
                 or (
                     previous_status == "starting"
                     and isinstance(last_event, Mapping)
-                    and last_event.get("event_type") == "service_offline"
+                    and last_event.get("event_type")
+                    in {"service_offline", "service_starting"}
                 )
             )
             if was_offline:

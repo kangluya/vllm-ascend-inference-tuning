@@ -518,8 +518,10 @@ class DashboardRepository:
     ) -> list[dict[str, Any]]:
         probe_round = _as_dict(state.get("probe_round"))
         previous_round = _as_dict(state.get("last_completed_probe_round"))
+        current_round_completed = probe_round.get("status") == "completed"
+        effective_round = probe_round if current_round_completed else previous_round
         recorded_results = {}
-        for result in _as_list(probe_round.get("service_results")):
+        for result in _as_list(effective_round.get("service_results")):
             if isinstance(result, Mapping):
                 service_id = _text(result.get("service_id"), "unknown")
                 recorded_results[service_id] = dict(result)
@@ -531,7 +533,6 @@ class DashboardRepository:
 
         active_incidents = self._active_incidents(incidents)
         monitor_stale = self._monitor_stale(manifest, state)
-        current_round_completed = probe_round.get("status") == "completed"
         probe_completed_at = (
             _as_dict(state.get("probe_round")).get("completed_at")
             or state.get("last_probe_completed_at")
@@ -582,12 +583,16 @@ class DashboardRepository:
                 item.get("panel_status") == "unknown" for item in related_incidents
             )
             availability_status = _text(result.get("availability_status"))
-            if availability_status in {"scheduled_offline", "starting"}:
+            if availability_status == "scheduled_offline":
                 status = availability_status
             elif has_fault_incident or any(signals) and not set(signals).issubset(
                 UNKNOWN_SIGNALS
             ):
                 status = "fault"
+            elif availability_status == "fault":
+                status = "fault"
+            elif availability_status == "starting":
+                status = "starting"
             elif has_unknown_incident or inconclusive or signals:
                 status = "unknown"
             elif monitor_stale:
@@ -882,10 +887,14 @@ class CollectorDashboardRepository:
             )
             if signals_from_previous_round:
                 signals = previous_signals
-            if availability_status in {"scheduled_offline", "starting"}:
+            if availability_status == "scheduled_offline":
                 status = availability_status
             elif has_fault or signals and not set(signals).issubset(UNKNOWN_SIGNALS):
                 status = "fault"
+            elif availability_status == "fault":
+                status = "fault"
+            elif availability_status == "starting":
+                status = "starting"
             elif has_unknown or signals or inconclusive:
                 status = "unknown"
             elif monitor_stale:

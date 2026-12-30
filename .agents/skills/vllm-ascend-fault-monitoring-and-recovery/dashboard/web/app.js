@@ -50,7 +50,7 @@ const STATUS_LABELS = {
   completed: "已完成",
   unreachable: "采集不可达",
   scheduled_offline: "下线",
-  starting: "恢复中",
+  starting: "启动中",
 };
 
 const STATUS_TONES = {
@@ -191,9 +191,23 @@ function category(incident) {
   return SIGNAL_TYPES[signal] || signal || "未分类";
 }
 
+function unresolvedInstanceKeys(incidents) {
+  const keys = new Set();
+  for (const incident of incidents) {
+    const services = Array.isArray(incident.affected_services) && incident.affected_services.length
+      ? incident.affected_services
+      : [incident.service || incident.recovery_group || "__deployment__"];
+    for (const service of services) {
+      if (service) keys.add(JSON.stringify([incident.deployment_key, service]));
+    }
+  }
+  return keys;
+}
+
 function renderSummary() {
   const {summary, fault_metrics: metrics} = state.data;
   const open = state.incidents.filter((i) => !incidentIsResolved(i));
+  const unresolvedInstances = unresolvedInstanceKeys(open);
   const uncertain = state.data.deployments.filter((d) =>
     !["fault", "healthy", "scheduled_offline", "starting"].includes(d.status)
   );
@@ -201,7 +215,7 @@ function renderSummary() {
   $("#kpi-healthy").textContent = summary.healthy_count;
   $("#kpi-fault").textContent = summary.fault_count;
   $("#kpi-unknown").textContent = uncertain.length;
-  $("#kpi-incidents").textContent = open.length;
+  $("#kpi-incidents").textContent = unresolvedInstances.size;
   $("#kpi-offline").textContent = state.data.deployments.filter(
     (deployment) => deployment.status === "scheduled_offline"
   ).length;

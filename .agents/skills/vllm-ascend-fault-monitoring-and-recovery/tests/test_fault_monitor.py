@@ -856,6 +856,15 @@ class FaultMonitorTests(unittest.TestCase):
             self.assertEqual(offline["status"], "scheduled_offline_pending")
             self.assertTrue(offline["suppress_incidents"])
             self.assertTrue(offline["scheduled_offline_pending"])
+            self.assertFalse(offline["planned_offline_confirmation"])
+
+            monitor.service_availability["decode-0"].update(
+                {"availability_status": "online", "online": True}
+            )
+            planned_offline = monitor._availability_for_service(
+                service, datetime(2026, 12, 24, 23, 0, tzinfo=timezone.utc)
+            )
+            self.assertTrue(planned_offline["planned_offline_confirmation"])
 
             self.assertFalse(
                 monitor._scheduled_offline_probe_unhealthy(
@@ -881,6 +890,106 @@ class FaultMonitorTests(unittest.TestCase):
                     }
                 )
             )
+
+    def test_online_scheduled_service_does_not_fall_back_to_starting(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest_path = root / "monitor-manifest.json"
+            service = {
+                "service_id": "decode-0",
+                "host": "node-a",
+                "container": "decode-0",
+                "process_check_command": ["docker", "exec", "decode-0", "true"],
+                "availability_schedule": {
+                    "timezone": "UTC",
+                    "windows": [{"start": "08:00", "end": "22:00"}],
+                    "startup_grace_period_seconds": 3600,
+                },
+            }
+            atomic_write_json(
+                manifest_path,
+                {"deployment_key": "deployment-1", "services": [service]},
+            )
+            monitor = Monitor(manifest_path)
+            monitor.service_availability["decode-0"] = {
+                "window_key": "2026-12-24:0480-1320:UTC",
+                "online": True,
+            }
+
+            state = monitor._availability_for_service(
+                service, datetime(2026, 12, 24, 10, 0, tzinfo=timezone.utc)
+            )
+            self.assertEqual(state["status"], "online")
+            self.assertTrue(state["online"])
+
+            monitor.current_status = "running"
+            monitor.write_state = Mock(
+                side_effect=lambda _status, **extra: monitor.state.update(extra)
+            )
+            monitor._availability_for_service = Mock(
+                return_value={
+                    "status": "online",
+                    "suppress_incidents": False,
+                    "online": True,
+                    "schedule": {"grace_seconds": 3600},
+                }
+            )
+            monitor.probe = Mock(
+                return_value={
+                    "service_id": "decode-0",
+                    "signals": ["process_missing"],
+                    "inconclusive_probes": [],
+                    "observation": {"probe_results": {}},
+                }
+            )
+            monitor.probe_all()
+            result = monitor.state["probe_round"]["service_results"][0]
+            self.assertEqual(result["availability_status"], "fault")
+
+    def test_dashboard_export_uses_last_completed_round_when_current_round_runs(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest_path = root / "monitor-manifest.json"
+            service = {
+                "service_id": "decode-0",
+                "host": "node-a",
+                "container": "decode-0",
+                "process_check_command": ["docker", "exec", "decode-0", "true"],
+            }
+            atomic_write_json(
+                manifest_path,
+                {"deployment_key": "deployment-1", "services": [service]},
+            )
+            monitor = Monitor(manifest_path)
+            monitor.state = {
+                "status": "running",
+                "updated_at": "2026-12-24T08:01:00+00:00",
+                "last_probe_completed_at": "2026-12-24T08:00:00+00:00",
+                "last_completed_probe_round": {
+                    "sequence": 1,
+                    "status": "completed",
+                    "completed_at": "2026-12-24T08:00:00+00:00",
+                    "service_results": [
+                        {
+                            "service_id": "decode-0",
+                            "availability_status": "starting",
+                            "signals": ["process_missing"],
+                            "inconclusive_probes": [],
+                            "observation": {},
+                        }
+                    ],
+                },
+                "probe_round": {
+                    "sequence": 2,
+                    "status": "running",
+                    "service_results": [],
+                },
+            }
+
+            snapshot = monitor.dashboard_snapshot()
+            self.assertEqual(snapshot["probe_round"]["status"], "completed")
+            self.assertEqual(snapshot["services"][0]["availability_status"], "starting")
+            self.assertEqual(snapshot["observed_at"], "2026-12-24T08:00:00+00:00")
 
     def test_multiple_monitors_use_isolated_deployment_roots(self) -> None:
         with tempfile.TemporaryDirectory() as directory:

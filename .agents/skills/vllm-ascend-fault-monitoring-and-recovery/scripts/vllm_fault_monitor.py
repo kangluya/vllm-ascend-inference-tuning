@@ -999,6 +999,16 @@ class Monitor:
             return {"status": "online", "suppress_incidents": False}
         if not schedule["active"]:
             runtime = self.service_availability.get(service_id, {})
+            previous_status = str(runtime.get("availability_status") or "")
+            if previous_status == "fault":
+                return {
+                    "status": "fault",
+                    "suppress_incidents": False,
+                    "outside_window": True,
+                    "planned_offline_confirmation": False,
+                    "schedule": schedule,
+                }
+            planned_offline_confirmation = runtime.get("online") is True
             if runtime.get("availability_status") != "scheduled_offline":
                 runtime["availability_status"] = SCHEDULED_OFFLINE_PENDING
                 runtime["schedule_timezone"] = schedule["timezone"]
@@ -1008,6 +1018,7 @@ class Monitor:
                     "status": SCHEDULED_OFFLINE_PENDING,
                     "suppress_incidents": True,
                     "scheduled_offline_pending": True,
+                    "planned_offline_confirmation": planned_offline_confirmation,
                     "schedule": schedule,
                 }
             return {
@@ -1027,7 +1038,12 @@ class Monitor:
         runtime["startup_grace_period_seconds"] = schedule["grace_seconds"]
         self.service_availability[service_id] = runtime
         if runtime.get("online") is True:
-            return {"status": "online", "suppress_incidents": False, "schedule": schedule}
+            return {
+                "status": "online",
+                "suppress_incidents": False,
+                "online": True,
+                "schedule": schedule,
+            }
         startup_expired = (
             schedule["now"]
             >= schedule["window_start"] + timedelta(seconds=schedule["grace_seconds"])
@@ -1120,23 +1136,19 @@ class Monitor:
             if isinstance(probe_round_value, Mapping)
             else {}
         )
-        results = {
-            str(result.get("service_id")): result
-            for result in probe_round.get("service_results", [])
-            if isinstance(result, Mapping)
-        }
         previous_round_value = self.state.get("last_completed_probe_round", {})
         previous_round = (
             dict(previous_round_value)
             if isinstance(previous_round_value, Mapping)
             else {}
         )
-        previous_results = {
+        current_round_completed = probe_round.get("status") == "completed"
+        export_round = probe_round if current_round_completed else previous_round
+        results = {
             str(result.get("service_id")): result
-            for result in previous_round.get("service_results", [])
+            for result in export_round.get("service_results", [])
             if isinstance(result, Mapping)
         }
-        current_round_completed = probe_round.get("status") == "completed"
         services: list[dict[str, Any]] = []
         for service in self.services:
             service_id = str(
@@ -1148,25 +1160,19 @@ class Monitor:
                 if isinstance(result.get("observation"), Mapping)
                 else {}
             )
-            previous_result = previous_results.get(service_id, {})
-            previous_signals = (
-                []
-                if current_round_completed
-                else list(previous_result.get("signals", []))
-            )
             services.append(
                 {
                     "service_id": service_id,
                     "config": _dashboard_service_config(service),
                     "availability_status": result.get("availability_status"),
                     "signals": list(result.get("signals", [])),
-                    "previous_signals": previous_signals,
+                    "previous_signals": [],
                     "inconclusive_probes": list(
                         result.get("inconclusive_probes", [])
                     ),
                     "observation": observation,
                     "probe_results": dict(observation.get("probe_results", {})),
-                    "probe_round_status": probe_round.get("status"),
+                    "probe_round_status": export_round.get("status"),
                 }
             )
         incidents: list[dict[str, Any]] = []
@@ -1194,9 +1200,10 @@ class Monitor:
             "schema_version": 1,
             "deployment_key": self.manifest.get("deployment_key"),
             "monitor_id": monitor_id,
-            "sequence": int(probe_round.get("sequence") or self.heartbeat_count),
+            "sequence": int(export_round.get("sequence") or self.heartbeat_count),
             "observed_at": str(
-                probe_round.get("completed_at")
+                export_round.get("completed_at")
+                or self.state.get("last_probe_completed_at")
                 or self.state.get("updated_at")
                 or utc_now()
             ),
@@ -1210,7 +1217,7 @@ class Monitor:
                 ),
             },
             "probe_round": {
-                key: probe_round.get(key)
+                key: export_round.get(key)
                 for key in (
                     "sequence",
                     "status",
@@ -1803,16 +1810,54 @@ class Monitor:
                         )
                         runtime = self.service_availability.setdefault(service_id, {})
                         if self._scheduled_offline_probe_unhealthy(result):
-                            runtime["availability_status"] = "scheduled_offline"
-                            runtime["online"] = False
-                            runtime["offline_confirmed_at"] = utc_now()
-                            result = self._availability_result(service, "scheduled_offline")
+                            if availability.get("planned_offline_confirmation"):
+                                runtime["availability_status"] = "scheduled_offline"
+                                runtime["online"] = False
+                                runtime["offline_confirmed_at"] = utc_now()
+                                result = self._availability_result(service, "scheduled_offline")
+                            else:
+                                runtime["availability_status"] = "fault"
+                                result["availability_status"] = "fault"
+                                result["signals"] = sorted(
+                                    set(result.get("signals", [])) | {STARTUP_TIMEOUT}
+                                )
+                                self._record_incident(
+                                    service,
+                                    result.get("observation", {}),
+                                    [
+                                        "service did not become healthy before the availability window ended"
+                                    ],
+                                    None,
+                                    result["signals"],
+                                    1,
+                                    None,
+                                )
                         else:
                             runtime["availability_status"] = SCHEDULED_OFFLINE_PENDING
+                            runtime["online"] = True
+                            runtime["online_at"] = utc_now()
                             result["availability_status"] = "online"
                             result["signals"] = []
                             result["inconclusive_probes"] = []
-                    if (
+                    if availability.get("outside_window"):
+                        healthy = self._base_probes_healthy(
+                            service,
+                            result,
+                            ignore_business_failures=True,
+                        )
+                        service_id = str(
+                            service.get("service_id") or service.get("container") or "unknown"
+                        )
+                        runtime = self.service_availability.setdefault(service_id, {})
+                        if healthy:
+                            runtime["availability_status"] = "online"
+                            runtime["online"] = True
+                            runtime["online_at"] = utc_now()
+                            result["availability_status"] = "online"
+                        else:
+                            runtime["availability_status"] = "fault"
+                            result["availability_status"] = "fault"
+                    elif (
                         availability.get("schedule") is not None
                         and not availability.get("scheduled_offline_pending")
                     ):
@@ -1826,10 +1871,15 @@ class Monitor:
                         )
                         runtime = self.service_availability.setdefault(service_id, {})
                         if healthy:
+                            runtime["availability_status"] = "online"
                             runtime["online"] = True
                             runtime["online_at"] = utc_now()
                             result["availability_status"] = "online"
+                        elif availability.get("online"):
+                            runtime["availability_status"] = "fault"
+                            result["availability_status"] = "fault"
                         elif availability.get("startup_expired"):
+                            runtime["availability_status"] = "fault"
                             result["availability_status"] = "fault"
                             result["signals"] = sorted(
                                 set(result.get("signals", [])) | {STARTUP_TIMEOUT}
@@ -1847,6 +1897,7 @@ class Monitor:
                                 None,
                             )
                         else:
+                            runtime["availability_status"] = "starting"
                             result["availability_status"] = "starting"
                 completed_services += 1
                 service_results.append(result)

@@ -697,25 +697,6 @@ class SQLiteCollectorStore:
                         "incident_id": incident_id,
                         "event_key": row["event_key"],
                     }
-            if (
-                source == "monitor"
-                and event_type == "incident_observed"
-                and status == "detected"
-            ):
-                current = self._current_incident(deployment_key, incident_id)
-                if (
-                    current.get("monitor_status") == "detected"
-                    and current.get("signals") == payload.get("signals")
-                    and current.get("service") == payload.get("service")
-                    and current.get("node") == payload.get("node")
-                ):
-                    return {
-                        "accepted": True,
-                        "status": "coalesced",
-                        "deployment_key": deployment_key,
-                        "incident_id": incident_id,
-                        "event_key": key,
-                    }
             cursor = self._connection.execute(
                 """
                 INSERT OR IGNORE INTO incident_events (

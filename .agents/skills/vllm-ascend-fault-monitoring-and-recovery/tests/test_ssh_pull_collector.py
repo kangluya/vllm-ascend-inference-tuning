@@ -147,11 +147,35 @@ class SSHPullCollectorTests(unittest.TestCase):
                 events = store.availability_events()
                 self.assertEqual(
                     [event["event_type"] for event in events],
-                    ["service_offline", "service_online"],
+                    ["service_offline", "service_starting", "service_online"],
                 )
                 self.assertEqual(events[0]["status"], "scheduled_offline")
-                self.assertEqual(events[1]["status"], "online")
+                self.assertEqual(events[1]["status"], "starting")
+                self.assertEqual(events[2]["status"], "online")
                 self.assertEqual(events[0]["service_id"], "decode-0")
+            finally:
+                store.close()
+
+    def test_pull_does_not_treat_missing_availability_as_online(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            configuration = self._configuration(root)
+            first = self._snapshot()
+            first["services"][0]["availability_status"] = "starting"
+            second = json.loads(json.dumps(first))
+            second["sequence"] = 8
+            second["services"][0].pop("availability_status", None)
+            responses = [json.dumps(first), json.dumps(second)]
+
+            def runner(command, _timeout):
+                return subprocess.CompletedProcess(command, 0, responses.pop(0), "")
+
+            store = SQLiteCollectorStore(root / "collector.db")
+            try:
+                collector = SSHPullCollector(configuration, store, runner=runner)
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(collector.poll_once(), (1, 1))
+                self.assertEqual(store.availability_events(), [])
             finally:
                 store.close()
 
@@ -307,7 +331,11 @@ class SSHPullCollectorTests(unittest.TestCase):
                 self.assertEqual(incident["status"], "waiting_for_user")
                 self.assertEqual(incident["agent_status"], "waiting_for_user")
                 self.assertEqual(incident["monitor_status"], "detected")
-                self.assertEqual(len(incident["timeline"]), 1)
+                self.assertEqual(len(incident["timeline"]), 2)
+                self.assertEqual(
+                    [event["source"] for event in incident["timeline"]],
+                    ["monitor", "pi_agent"],
+                )
             finally:
                 store.close()
 

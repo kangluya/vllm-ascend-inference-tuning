@@ -350,6 +350,49 @@ class DashboardRepositoryTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_active_fault_overrides_stale_starting_availability(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_snapshot(
+                    {
+                        "schema_version": 1,
+                        "deployment_key": "deployment-1",
+                        "sequence": 1,
+                        "observed_at": "2026-12-30T08:00:00+00:00",
+                        "monitor": {"status": "running"},
+                        "probe_round": {"status": "completed"},
+                        "manifest": {"probe_interval_seconds": 30},
+                        "services": [
+                            {
+                                "service_id": "prefill-0",
+                                "availability_status": "starting",
+                                "signals": [],
+                                "inconclusive_probes": [],
+                                "observation": {},
+                            }
+                        ],
+                        "incidents": [
+                            {
+                                "incident_id": "incident-prefill-0",
+                                "status": "detected",
+                                "monitor_status": "detected",
+                                "service": "prefill-0",
+                                "signals": ["process_missing"],
+                                "updated_at": "2026-12-30T08:00:00+00:00",
+                            }
+                        ],
+                    }
+                )
+
+                deployment = CollectorDashboardRepository(store).dashboard()[
+                    "deployments"
+                ][0]
+                self.assertEqual(deployment["services"][0]["status"], "fault")
+                self.assertEqual(deployment["status"], "fault")
+            finally:
+                store.close()
+
     def test_collector_compares_event_times_across_timezones(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             store = SQLiteCollectorStore(Path(directory) / "collector.db")
@@ -568,6 +611,52 @@ class DashboardRepositoryTests(unittest.TestCase):
                 self.assertEqual(first["status"], "stored")
                 self.assertEqual(repeated["status"], "coalesced")
                 self.assertEqual(len(detail["timeline"]), 1)
+            finally:
+                store.close()
+
+    def test_first_monitor_event_is_stored_after_snapshot_materializes_incident(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            store = SQLiteCollectorStore(Path(directory) / "collector.db")
+            try:
+                store.ingest_snapshot(
+                    {
+                        "schema_version": 1,
+                        "deployment_key": "deployment-1",
+                        "sequence": 1,
+                        "observed_at": "2026-12-21T10:00:00+00:00",
+                        "services": [],
+                        "incidents": [
+                            {
+                                "incident_id": "incident-1",
+                                "service": "decode-0",
+                                "node": "node-a",
+                                "monitor_status": "detected",
+                                "status": "detected",
+                                "signals": ["process_missing"],
+                                "updated_at": "2026-12-21T10:00:00+00:00",
+                            }
+                        ],
+                    }
+                )
+                result = store.ingest_event(
+                    {
+                        "event_id": "monitor-event-first-after-snapshot",
+                        "source": "monitor",
+                        "deployment_key": "deployment-1",
+                        "incident_id": "incident-1",
+                        "event_type": "incident_observed",
+                        "status": "detected",
+                        "occurred_at": "2026-12-21T10:00:00+00:00",
+                        "service": "decode-0",
+                        "node": "node-a",
+                        "signals": ["process_missing"],
+                    }
+                )
+
+                self.assertEqual(result["status"], "stored")
+                detail = store.incident("deployment-1", "incident-1")
+                self.assertEqual(len(detail["timeline"]), 1)
+                self.assertEqual(detail["timeline"][0]["event_type"], "incident_observed")
             finally:
                 store.close()
 
@@ -867,11 +956,11 @@ class DashboardRepositoryTests(unittest.TestCase):
                 )
 
                 incident = store.incident("deployment-1", "incident-1")
-                self.assertEqual(result["status"], "coalesced")
+                self.assertEqual(result["status"], "stored")
                 self.assertEqual(incident["status"], "waiting_for_user")
                 self.assertEqual(incident["agent_status"], "waiting_for_user")
                 self.assertEqual(incident["monitor_status"], "detected")
-                self.assertEqual(len(incident["timeline"]), 2)
+                self.assertEqual(len(incident["timeline"]), 3)
             finally:
                 store.close()
 
