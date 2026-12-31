@@ -706,6 +706,87 @@ class FaultMonitorTests(unittest.TestCase):
                 monitor.probe_all()
             self.assertEqual(read_json(event_path, {})["status"], "recovered_observed")
 
+    def test_business_timeout_needs_fresh_success_before_auto_recovery(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            service = {
+                "service_id": "router-0",
+                "host": "node-a",
+                "container": "router-0",
+                "recovery_group": "router-group",
+                "process_check_command": ["docker", "exec", "router-0", "pgrep", "-af", "vllm"],
+                "business_probe_command": ["curl", "-fsS", "http://localhost/health"],
+            }
+            manifest_path = root / "monitor-manifest.json"
+            atomic_write_json(
+                manifest_path,
+                {
+                    "deployment_key": "deployment-1",
+                    "deployment_dir": str(root),
+                    "services": [service],
+                },
+            )
+            monitor = Monitor(manifest_path)
+            timeout_observation = {
+                "service_id": "router-0",
+                "host": "node-a",
+                "deployment_mode": "container",
+                "container": "router-0",
+                "ssh_reachable": True,
+                "container_status": "running",
+                "process_present": True,
+                "business_ok": None,
+                "probe_results": {
+                    "docker_inspect": {"outcome": "ok", "kind": "ok"},
+                    "process": {"outcome": "ok", "kind": "ok"},
+                    "business_probe": {"outcome": "unknown", "kind": "http_timeout"},
+                },
+            }
+            incident = build_incident(
+                {"deployment_key": "deployment-1"},
+                service,
+                timeout_observation,
+                ["business_probe: http_timeout"],
+                signals=["probe_execution_error"],
+            )
+            incident["status"] = "waiting_for_user"
+            event_path = root / "events" / "incident-business-timeout.json"
+            atomic_write_json(event_path, incident)
+
+            healthy_result = {
+                "service_id": "router-0",
+                "signals": [],
+                "inconclusive_probes": [],
+                "observation": {
+                    **timeout_observation,
+                    "probe_results": {
+                        "docker_inspect": {"outcome": "ok", "kind": "ok"},
+                        "process": {"outcome": "ok", "kind": "ok"},
+                    },
+                },
+            }
+            for sequence in range(1, 4):
+                monitor._observe_auto_recovery([service], [healthy_result], sequence)
+            self.assertEqual(read_json(event_path, {})["status"], "waiting_for_user")
+
+            business_success_result = {
+                **healthy_result,
+                "observation": {
+                    **healthy_result["observation"],
+                    "business_ok": True,
+                    "probe_results": {
+                        **healthy_result["observation"]["probe_results"],
+                        "business_probe": {"outcome": "ok", "kind": "ok"},
+                    },
+                },
+            }
+            monitor._observe_auto_recovery([service], [business_success_result], 4)
+            monitor._observe_auto_recovery([service], [healthy_result], 5)
+            monitor._observe_auto_recovery([service], [healthy_result], 6)
+            self.assertEqual(
+                read_json(event_path, {})["status"], "recovered_observed"
+            )
+
     def test_npu_health_parser(self) -> None:
         self.assertTrue(npu_health_ok("Health : OK\n", 0))
         self.assertTrue(npu_health_ok("npu-smi info\n", 0))

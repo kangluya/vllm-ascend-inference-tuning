@@ -1447,7 +1447,7 @@ class Monitor:
         services: Sequence[Mapping[str, Any]],
         results: Sequence[Mapping[str, Any]],
     ) -> bool:
-        """Require one successful business probe after business_failed."""
+        """Require one successful business probe after a business failure or timeout."""
         result_by_service = {
             str(result.get("service_id")): result
             for result in results
@@ -1462,7 +1462,24 @@ class Monitor:
                 continue
             if effective_incident_status(incident) not in AUTO_RECOVERY_ELIGIBLE_STATES:
                 continue
-            if "business_failed" in incident.get("signals", []):
+            signals = set(incident.get("signals", []))
+            business_issue = "business_failed" in signals
+            if not business_issue and "probe_execution_error" in signals:
+                for observation_key in ("last_observation", "observation"):
+                    observation = incident.get(observation_key)
+                    if not isinstance(observation, Mapping):
+                        continue
+                    probe_results = observation.get("probe_results")
+                    if not isinstance(probe_results, Mapping):
+                        continue
+                    detail = probe_results.get("business_probe")
+                    if isinstance(detail, Mapping) and (
+                        detail.get("outcome") == "unknown"
+                        or detail.get("kind") in PERSISTENT_UNKNOWN_KINDS
+                    ):
+                        business_issue = True
+                        break
+            if business_issue:
                 has_business_failure = True
                 break
         if not has_business_failure:

@@ -92,6 +92,23 @@ function parseFaultEvent(value: unknown): FaultEvent {
 	};
 }
 
+function faultContext(event: FaultEvent): string {
+	const summary = event.summary ?? {};
+	const service = typeof summary.service === "string" ? summary.service : "";
+	const node = typeof summary.node === "string" ? summary.node : "";
+	const signals = Array.isArray(summary.signals)
+		? summary.signals.filter((item): item is string => typeof item === "string")
+		: [];
+	return [
+		`模型部署：${event.deployment_key}`,
+		service ? `服务实例：${service}` : "",
+		node ? `故障节点：${node}` : "",
+		signals.length ? `探针信号：${signals.join("、")}` : "",
+	]
+		.filter(Boolean)
+		.join("；");
+}
+
 async function handleFaultEvent(
 	pi: ExtensionAPI,
 	request: IncomingMessage,
@@ -130,11 +147,14 @@ async function handleFaultEvent(
 		return;
 	}
 	try {
+		const context = faultContext(event);
 		pi.sendMessage(
 			{
 				customType: "vllm-fault-event",
 				content:
 					"检测到新的 vLLM 故障事件。" +
+					context +
+					"。" +
 					"请读取事件文件、同一部署的历史 incident、部署清单和相关日志，" +
 					"先复盘是否存在相似故障及上次处理结果，" +
 					"按照故障恢复 Skill 完成复核、恢复和验收。" +
